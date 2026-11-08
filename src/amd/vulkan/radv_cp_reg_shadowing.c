@@ -43,6 +43,11 @@ radv_create_shadow_regs_preamble(struct radv_device *device, struct radv_queue_s
    ac_pm4_emit_commands(cs->b, pm4);
 
    ws->cs_pad(cs->b, 0);
+#ifdef RADV_PS5
+   result = ws->cs_finalize(cs->b);
+   if (result != VK_SUCCESS)
+      goto fail_ib_buffer;
+#endif
 
    result = radv_bo_create(
       device, NULL, cs->b->cdw * 4, 4096, ws->cs_domain(ws),

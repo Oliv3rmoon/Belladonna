@@ -34,7 +34,7 @@ void ralloc_free(void *p) {(void)p;abort();}
 typedef int VkResult;
 #define VK_SUCCESS 0
 #define VK_ERROR_OUT_OF_HOST_MEMORY -1
-struct ac_cmdbuf {uint32_t *buf; uint32_t cdw,max_dw,reserved_dw;};
+struct ac_cmdbuf {uint32_t *buf; uint32_t cdw,max_dw,reserved_dw;bool recording_failed;};
 enum amd_ip_type {AMD_IP_GFX};
 #define radv_ps5_cs(p) ((struct radv_ps5_cs *)(p))
 #define malloc words_alloc

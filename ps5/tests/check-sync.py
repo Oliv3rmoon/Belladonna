@@ -96,7 +96,7 @@ static int u_cnd_monotonic_timedwait(int *cond, int *lock, const struct timespec
 source += function(sync, "radv_ps5_sync_ready")
 source += function(sync, "radv_ps5_sync_wait_many")
 source += r'''
-struct ac_cmdbuf { uint32_t cdw, max_dw; uint32_t *buf; };
+struct ac_cmdbuf { uint32_t cdw, max_dw; uint32_t *buf; bool recording_failed; };
 struct radv_ps5_cs_chunk { bool starts_submission; uint32_t cdw; uint32_t *words; };
 struct radv_ps5_cs { struct ac_cmdbuf base; int status; int chunks; bool buf_starts_submission; };
 #define radv_ps5_cs(p) ((struct radv_ps5_cs *)(p))
