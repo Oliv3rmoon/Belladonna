@@ -15,6 +15,22 @@ struct ac_cmdbuf {
    uint32_t *buf;        /* The base pointer of the chunk. */
 
    bool context_roll;
+#ifdef RADV_PS5
+   /* Failed recording still advances logical counters for packet bookkeeping,
+    * but no emitter may access the retained physical command storage. */
+   bool recording_failed;
+#endif
 };
+
+static inline bool
+ac_cmdbuf_recording_failed(const struct ac_cmdbuf *cs)
+{
+#ifdef RADV_PS5
+   return cs->recording_failed;
+#else
+   (void)cs;
+   return false;
+#endif
+}
 
 #endif

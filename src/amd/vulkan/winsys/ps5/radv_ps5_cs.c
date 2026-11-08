@@ -103,8 +103,12 @@ static void
 radv_ps5_cs_grow(struct ac_cmdbuf *base, size_t min_size)
 {
    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
-   if (cs->status != VK_SUCCESS) {
+   if (cs->status != VK_SUCCESS || min_size > UINT32_MAX - 16u) {
+      if (cs->status == VK_SUCCESS)
+         cs->status = VK_ERROR_OUT_OF_HOST_MEMORY;
+      cs->base.recording_failed = true;
       cs->base.cdw = 0;
+      cs->base.reserved_dw = 0;
       return;
    }
    /* The current chunk is finished as it stands: every packet RADV writes
@@ -127,6 +131,8 @@ radv_ps5_cs_grow(struct ac_cmdbuf *base, size_t min_size)
       cs->base.max_dw = done.max_dw;
       cs->base.cdw = 0;
       cs->status = VK_ERROR_OUT_OF_HOST_MEMORY;
+      cs->base.recording_failed = true;
+      cs->base.reserved_dw = 0;
       return;
    }
    cs->words_in_chunks += done.cdw;
@@ -136,7 +142,7 @@ radv_ps5_cs_grow(struct ac_cmdbuf *base, size_t min_size)
 static void
 radv_ps5_cs_emit_nops(struct radv_ps5_cs *cs, unsigned count)
 {
-   if (count == 0)
+   if (count == 0 || cs->status != VK_SUCCESS)
       return;
    if (count == 1) {
       cs->base.buf[cs->base.cdw++] = PKT3_NOP_PAD;
@@ -151,6 +157,8 @@ static void
 radv_ps5_cs_pad(struct ac_cmdbuf *base, unsigned leave_dw_space)
 {
    struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+   if (cs->status != VK_SUCCESS)
+      return;
    const uint32_t mask = cs->ws->info.ip[cs->ip_type].ib_pad_dw_mask;
    const uint32_t unaligned = (cs->base.cdw + leave_dw_space) & mask;
    if (unaligned)
@@ -175,6 +183,7 @@ radv_ps5_cs_reset(struct ac_cmdbuf *base)
    cs->buf_starts_submission = false;
    cs->split_at = 0;
    cs->status = VK_SUCCESS;
+   cs->base.recording_failed = false;
 }
 
 static bool
@@ -259,6 +268,7 @@ radv_ps5_cs_execute_secondary(struct ac_cmdbuf *parent_base, struct ac_cmdbuf *c
       return;
    if (child->status != VK_SUCCESS) {
       parent->status = child->status;
+      parent->base.recording_failed = true;
       return;
    }
    /* Each of the child's chunks lands whole in one chunk of the parent, so
@@ -290,7 +300,9 @@ radv_ps5_cs_execute_ib(struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo, const 
     * console faults; the physical device does not report device-generated
     * commands (radeon_info.has_gpu_written_ibs). */
    fprintf(stderr, "radv/ps5: an indirect buffer was recorded; the console cannot run one\n");
-   radv_ps5_cs(cs)->status = VK_ERROR_FEATURE_NOT_PRESENT;
+   if (radv_ps5_cs(cs)->status == VK_SUCCESS)
+      radv_ps5_cs(cs)->status = VK_ERROR_FEATURE_NOT_PRESENT;
+   cs->recording_failed = true;
 }
 
 static void

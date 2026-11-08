@@ -929,6 +929,11 @@ radv_create_gfx_preamble(struct radv_device *device)
    radv_emit_graphics(device, cs);
 
    device->ws->cs_pad(cs->b, 0);
+#ifdef RADV_PS5
+   result = device->ws->cs_finalize(cs->b);
+   if (result != VK_SUCCESS)
+      goto fail;
+#endif
 
    result = radv_bo_create(
       device, NULL, cs->b->cdw * 4, 4096, device->ws->cs_domain(device->ws),
