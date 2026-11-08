@@ -16,6 +16,7 @@ python3 ps5/tests/test_cs_dump.py
 python3 ps5/tests/test_gpu_clock.py
 python3 ps5/tests/test_graphics_upload.py
 python3 ps5/tests/test_graphics_compile_errors.py
+python3 ps5/tests/test_shader_debug_alloc.py
 python3 ps5/tests/test_gs_setup.py
 python3 ps5/tests/test_query_bounds.py
 python3 ps5/tests/test_allocator.py
