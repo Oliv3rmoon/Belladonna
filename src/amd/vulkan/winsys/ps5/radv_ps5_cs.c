@@ -543,10 +543,15 @@ radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq)
    *claim = (struct radv_ps5_in_flight){.seq = seq, .dedicated = {.physical = -1}};
 
    if (count > RADV_PS5_RING_WORDS / 2) {
-      if (!radv_ps5_memory_alloc((uint64_t)count * 4, RADV_PS5_LARGE_BYTES, true, &claim->dedicated))
+      if (radv_ps5_memory_alloc((uint64_t)count * 4, RADV_PS5_LARGE_BYTES, true, &claim->dedicated)) {
+         queue->in_flight_count++;
+         return (uint32_t *)claim->dedicated.cpu;
+      }
+      /* A dedicated buffer avoids occupying most of the ring, but is optional
+       * when the whole stream fits there. On allocation failure use the owned
+       * ring, with the same completion waits as any other ring claim. */
+      if (count > RADV_PS5_RING_WORDS)
          return NULL;
-      queue->in_flight_count++;
-      return (uint32_t *)claim->dedicated.cpu;
    }
 
    /* Streams start on a 64-byte line and follow one another round the ring. */
