@@ -65,6 +65,9 @@ struct radv_ps5_queue {
    /* Written under submit_lock (submitted) or atomically (completed). */
    uint64_t submitted_seq;
    uint64_t completed_seq;
+   /* Sticky process-wide failure. Never turn failed work into completion or
+    * recycle its command memory merely because the device was lost. */
+   uint32_t lost;
 
    /* The tessellation factor ring AGC holds, and whether it holds RADV's
     * off-chip parameter (submit_lock). */
@@ -173,6 +176,16 @@ struct radv_ps5_ctx {
    uint64_t tess_factor_ring_va;
    uint32_t tess_factor_ring_size;
 };
+
+/* Atomic loss state shared by every context, sync waiter and submitter. Setting
+ * it wakes waiters and is safe while either queue lock is held. */
+bool radv_ps5_queue_is_lost(struct radv_ps5_queue *queue);
+/* True only for the first thread to latch loss; that thread owns diagnostics. */
+bool radv_ps5_queue_set_lost(struct radv_ps5_queue *queue);
+/* Track an outstanding wait's progress; an idle/host-only wait (seq == 0)
+ * resets its watchdog. Does not free memory or advance completion. */
+bool radv_ps5_queue_check_progress(struct radv_ps5_queue *queue, uint64_t seq, uint64_t completed,
+                                  uint64_t now, uint64_t *last, uint64_t *progress_at);
 
 /* Completion: the sequence the GPU has run up to, read from the marker. */
 uint64_t radv_ps5_queue_poll(struct radv_ps5_queue *queue);
