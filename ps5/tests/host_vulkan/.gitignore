@@ -6,3 +6,5 @@
 /shader_oom_api
 /fail_shader_calloc.so
 /shader_object_allocator_api
+
+/shader_debug_oom_api

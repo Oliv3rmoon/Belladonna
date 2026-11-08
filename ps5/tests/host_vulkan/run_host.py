@@ -11,6 +11,7 @@ p.add_argument('--label', default='candidate')
 p.add_argument('--expect-fixed-abi', action='store_true')
 p.add_argument('--allocation-failures', action='store_true', help='Test callback-owned pipeline batch allocation failures')
 p.add_argument('--shader-object-allocation-failures', action='store_true', help='Test linked/unlinked shader-object callback allocation cleanup')
+p.add_argument('--shader-debug-oom', action='store_true', help='Test captured shader statistics allocation with the verified calloc site')
 p.add_argument('--shader-oom-pc', help='Verified calloc return PC (hex) in the exact host ICD')
 p.add_argument('--shader-oom-icd-sha256', help='Required exact ICD SHA-256 for allocation injection')
 p.add_argument('--uncached-shaders', action='store_true', help='Use RADV_DEBUG=nocache for shader OOM tests')
@@ -22,6 +23,8 @@ if sum([bool(a.shader_oom_pc), a.allocation_failures, a.shader_object_allocation
     p.error('choose exactly one allocation test mode')
 if a.uncached_shaders and not a.shader_oom_pc:
     p.error('--uncached-shaders requires shader OOM mode')
+if a.shader_debug_oom and not a.shader_oom_pc:
+    p.error('--shader-debug-oom requires a verified shader OOM call site')
 root = pathlib.Path(__file__).resolve().parent
 out = root / ('results-' + a.label)
 out.mkdir(exist_ok=False)
@@ -49,7 +52,7 @@ for source in sorted((root/'shaders').glob('*')):
     run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', str(source), '-o', str(source)+'.spv'], source.name+'-compile')
     run(['spirv-val', '--target-env', 'vulkan1.3', str(source)+'.spv'], source.name+'-validate')
 program = ('shader_object_allocator_api' if a.shader_object_allocation_failures else
-           ('shader_oom_api' if a.shader_oom_pc else ('allocator_api' if a.allocation_failures else 'pipeline_api')))
+           (('shader_debug_oom_api' if a.shader_debug_oom else 'shader_oom_api') if a.shader_oom_pc else ('allocator_api' if a.allocation_failures else 'pipeline_api')))
 if a.shader_oom_pc:
     run(['clang-18', '-std=c11', '-shared', '-fPIC', '-O1', '-Wall', '-Wextra', '-Werror',
          'fail_shader_calloc.c', '-ldl', '-o', 'fail_shader_calloc.so'], 'injector-compile')
@@ -79,8 +82,8 @@ if a.shader_oom_pc:
     env['BELLADONNA_FAIL_CALLOC_PC'] = a.shader_oom_pc
     env['LD_PRELOAD'] = str(root/'fail_shader_calloc.so')
     if a.uncached_shaders: env['RADV_DEBUG'] = 'nocache'
-    inputs.extend([root/'shader_oom_api.c', root/'fail_shader_calloc.c', root/'fail_shader_calloc.so'])
-receipt = {'allocation_failures':a.allocation_failures, 'shader_object_allocation_failures':a.shader_object_allocation_failures, 'icd':str(a.icd.resolve()), 'label':a.label, 'expected_relocation': 'VK_ERROR_UNKNOWN' if a.expect_fixed_abi else 'VK_SUCCESS',
+    inputs.extend([root/(program+'.c'), root/'fail_shader_calloc.c', root/'fail_shader_calloc.so'])
+receipt = {'shader_debug_oom':a.shader_debug_oom, 'allocation_failures':a.allocation_failures, 'shader_object_allocation_failures':a.shader_object_allocation_failures, 'icd':str(a.icd.resolve()), 'label':a.label, 'expected_relocation': 'VK_ERROR_UNKNOWN' if a.expect_fixed_abi else 'VK_SUCCESS',
            'environment': {k:env[k] for k in ['VK_DRIVER_FILES','VK_ICD_FILENAMES','MESA_SHADER_CACHE_DIR','MESA_SHADER_CACHE_DISABLE','BELLADONNA_FAIL_CALLOC_PC','LD_PRELOAD','RADV_DEBUG'] if k in env},
            'sha256':{str(f):hashlib.sha256(f.read_bytes()).hexdigest() for f in inputs},
            'gpu_execution':False}

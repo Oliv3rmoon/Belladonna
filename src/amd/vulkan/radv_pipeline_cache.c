@@ -68,7 +68,8 @@ radv_shader_deserialize(struct radv_device *device, const void *key_data, size_t
    if (!shader)
       return NULL;
 
-   radv_parse_binary_debug_info(&device->compiler_info, binary, &shader->dbg);
+   if (radv_parse_binary_debug_info(&device->compiler_info, binary, &shader->dbg) != VK_SUCCESS)
+      goto fail;
 
    assert(key_size == sizeof(shader->hash));
    memcpy(shader->hash, key_data, key_size);
@@ -77,16 +78,27 @@ radv_shader_deserialize(struct radv_device *device, const void *key_data, size_t
    /* serialize_binary() has a fast path for when this debug information doesn't exist. */
    if (blob->current != blob->end) {
       shader->dbg.spirv_size = blob_read_uint32(blob);
-      shader->dbg.spirv = malloc(shader->dbg.spirv_size);
+      if (shader->dbg.spirv_size) {
+         shader->dbg.spirv = malloc(shader->dbg.spirv_size);
+         if (!shader->dbg.spirv)
+            goto fail;
+      }
       blob_copy_bytes(blob, shader->dbg.spirv, shader->dbg.spirv_size);
 
       const char *nir_string = blob_read_string(blob);
       const char *args_string = blob_read_string(blob);
       shader->dbg.nir_string = (nir_string && nir_string[0]) ? strdup(nir_string) : NULL;
       shader->dbg.args_string = (args_string && args_string[0]) ? strdup(args_string) : NULL;
+      if (blob->overrun || (nir_string && nir_string[0] && !shader->dbg.nir_string) ||
+          (args_string && args_string[0] && !shader->dbg.args_string))
+         goto fail;
    }
 
    return shader;
+
+fail:
+   radv_shader_unref(device, shader);
+   return NULL;
 }
 
 static struct vk_pipeline_cache_object *
@@ -202,8 +214,12 @@ radv_shader_create(struct radv_device *device, struct vk_pipeline_cache *cache, 
          return NULL;
       /* radv_parse_binary_debug_info() might have been done earlier by radv_shader_dump_asm(). Skip it in that case to
        * avoid memory leaks. */
-      if (!dbg || (!dbg->statistics && !dbg->ir_string && !dbg->disasm_string && !dbg->debug_info_count))
-         radv_parse_binary_debug_info(&device->compiler_info, binary, &shader->dbg);
+      if (!dbg || (!dbg->statistics && !dbg->ir_string && !dbg->disasm_string && !dbg->debug_info_count)) {
+         if (radv_parse_binary_debug_info(&device->compiler_info, binary, &shader->dbg) != VK_SUCCESS) {
+            radv_shader_unref(device, shader);
+            return NULL;
+         }
+      }
       return shader;
    }
 
