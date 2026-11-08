@@ -154,11 +154,11 @@ struct radv_ps5_cs {
    VkResult status;
    /* Finished chunks, oldest first; the current one is base.buf. */
    struct util_dynarray chunks;
-   uint32_t words_in_chunks;
+   uint64_t words_in_chunks;
    /* The current chunk starts at a split, and where in the stream the last
     * split (or the start) is. */
    bool buf_starts_submission;
-   uint32_t split_at;
+   uint64_t split_at;
 };
 
 static inline struct radv_ps5_cs *
