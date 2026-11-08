@@ -58,10 +58,59 @@ radv_shader_destroy(struct vk_device *_device, struct vk_pipeline_cache_object *
    free(shader);
 }
 
+/* The outer blob extent must already be checked. Validate the section layout
+ * before shader creation or debug decoding follows offsets stored in it. */
+static bool
+radv_shader_binary_has_valid_layout(const struct radv_shader_binary *binary)
+{
+   switch (binary->type) {
+   case RADV_BINARY_TYPE_LEGACY: {
+      if (binary->total_size < sizeof(struct radv_shader_binary_legacy))
+         return false;
+      const struct radv_shader_binary_legacy *bin = (const void *)binary;
+      const uint64_t size = sizeof(*bin) + (uint64_t)bin->stats_size + bin->code_size + bin->ir_size +
+                            bin->disasm_size + bin->debug_info_size;
+      if (size != binary->total_size || bin->exec_size > bin->code_size ||
+          (bin->stats_size && bin->stats_size != sizeof(struct amd_stats)) ||
+          bin->debug_info_size % sizeof(struct ac_shader_debug_info))
+         return false;
+
+      const uint8_t *ir = bin->data + bin->stats_size + bin->code_size;
+      const uint8_t *disasm = ir + bin->ir_size;
+      return (!bin->ir_size || memchr(ir, 0, bin->ir_size)) &&
+             (!bin->disasm_size || memchr(disasm, 0, bin->disasm_size));
+   }
+   case RADV_BINARY_TYPE_RTLD: {
+      if (binary->total_size < sizeof(struct radv_shader_binary_rtld))
+         return false;
+      const struct radv_shader_binary_rtld *bin = (const void *)binary;
+      /* The LLVM producer stores the IR length without its trailing NUL and
+       * reserves that byte even when IR debug output is disabled. */
+      const uint64_t size = sizeof(*bin) + (uint64_t)bin->elf_size + bin->llvm_ir_size + 1;
+      if (size != binary->total_size)
+         return false;
+      return !bin->llvm_ir_size || memchr(bin->data + bin->elf_size, 0, (size_t)bin->llvm_ir_size + 1);
+   }
+   default:
+      return false;
+   }
+}
+
 struct radv_shader *
 radv_shader_deserialize(struct radv_device *device, const void *key_data, size_t key_size, struct blob_reader *blob)
 {
+   if (!key_data || key_size != sizeof(((struct radv_shader *)0)->hash) || blob->overrun)
+      return NULL;
+
    const struct radv_shader_binary *binary = blob_read_bytes(blob, sizeof(struct radv_shader_binary));
+   if (!binary || blob->overrun || binary->total_size < sizeof(*binary))
+      return NULL;
+
+   /* Shader creation hashes the complete binary and reads its payload. Validate
+    * and consume that extent before passing it to any of those readers. */
+   blob_skip_bytes(blob, binary->total_size - sizeof(*binary));
+   if (blob->overrun || !radv_shader_binary_has_valid_layout(binary))
+      return NULL;
 
    struct radv_shader *shader;
    radv_shader_create_uncached(device, binary, false, NULL, NULL, &shader);
@@ -71,9 +120,7 @@ radv_shader_deserialize(struct radv_device *device, const void *key_data, size_t
    if (radv_parse_binary_debug_info(&device->compiler_info, binary, &shader->dbg) != VK_SUCCESS)
       goto fail;
 
-   assert(key_size == sizeof(shader->hash));
    memcpy(shader->hash, key_data, key_size);
-   blob_skip_bytes(blob, binary->total_size - sizeof(struct radv_shader_binary));
 
    /* serialize_binary() has a fast path for when this debug information doesn't exist. */
    if (blob->current != blob->end) {
