@@ -144,7 +144,8 @@ struct radv_graphics_state_key {
    uint32_t dynamic_line_rast_mode : 1;
    uint32_t enable_remove_point_size : 1;
    uint32_t dcc_decompress_gfx11 : 1;
-   uint32_t reserved : 12;
+   uint32_t ps5_relocate_vertex_tags : 1; /* closed producer/FS compilation; part of the pipeline cache key */
+   uint32_t reserved : 11;
 
    struct {
       uint8_t topology;

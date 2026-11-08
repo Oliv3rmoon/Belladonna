@@ -44,7 +44,7 @@ pipeline_guard = pipeline[start:end]
 cleanup_start = pipeline.index('compile_done:', end)
 cleanup_end = pipeline.index('\ndone:', cleanup_start)
 pipeline_cleanup = pipeline[cleanup_start:cleanup_end]
-check_start = pipeline.index('      if (result != VK_SUCCESS) {', pipeline.index('const VkResult result = radv_graphics_validate_vertex_tags('))
+check_start = pipeline.index('      if (result != VK_SUCCESS) {', pipeline.index('const VkResult result = radv_graphics_select_vertex_tags('))
 compile_cleanup = block(pipeline, check_start)
 
 prelude = r'''

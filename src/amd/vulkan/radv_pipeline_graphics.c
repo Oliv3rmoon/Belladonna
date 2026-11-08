@@ -2495,6 +2495,30 @@ radv_graphics_validate_vertex_tags(const nir_shader *fs, const nir_shader *produ
    return VK_SUCCESS;
 }
 
+/* A shader object or library may be reused with another peer. Only final
+ * pipelines without imported libraries have a closed interface here. */
+static bool
+radv_graphics_can_relocate_vertex_tags(bool is_library, bool imports_libraries, bool fast_linking)
+{
+   return !is_library && !imports_libraries && !fast_linking;
+}
+
+static VkResult
+radv_graphics_select_vertex_tags(const nir_shader *fs, const nir_shader *producer, bool relocate,
+                                 struct radv_nir_vertex_tags *tags)
+{
+   *tags = (struct radv_nir_vertex_tags)RADV_NIR_VERTEX_TAGS_DEFAULT;
+   if (!relocate || !fs || !producer)
+      return radv_graphics_validate_vertex_tags(fs, producer);
+
+   if (!radv_nir_allocate_vertex_tags(fs, producer, tags)) {
+      fprintf(stderr, "radv/ps5: cannot compile barycentric interface: no two whole varying locations are free "
+                      "in both producer and fragment shaders for vertex-order tags (driver limitation).\n");
+      return VK_ERROR_UNKNOWN;
+   }
+   return VK_SUCCESS;
+}
+
 VkResult
 radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, struct vk_pipeline_cache *cache,
                               struct radv_shader_stage *stages, const struct radv_graphics_state_key *gfx_state,
@@ -2620,6 +2644,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
     * device has the feature enabled. A geometry or mesh shader's primitives are not served yet. */
    mesa_shader_stage tag_stage = MESA_SHADER_NONE;
    bool ps5_vertex_order = false;
+   struct radv_nir_vertex_tags vertex_tags = RADV_NIR_VERTEX_TAGS_DEFAULT;
    if (compiler_info->ac->emulate_ps_strict_vertex_order) {
       mesa_shader_stage last_vgt = MESA_SHADER_NONE;
       radv_foreach_stage (i, active_nir_stages) {
@@ -2631,8 +2656,9 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
 
       /* Check both halves before rewriting either. A library or shader object
        * compiled alone must reserve the same tag interface as its later peer. */
-      const VkResult result = radv_graphics_validate_vertex_tags(
-         ps5_vertex_order ? fs : NULL, tag_stage != MESA_SHADER_NONE ? stages[tag_stage].nir : NULL);
+      const VkResult result = radv_graphics_select_vertex_tags(
+         ps5_vertex_order ? fs : NULL, tag_stage != MESA_SHADER_NONE ? stages[tag_stage].nir : NULL,
+         gfx_state->ps5_relocate_vertex_tags, &vertex_tags);
       if (result != VK_SUCCESS) {
          if (gs_compute_used) {
             for (unsigned j = 0; j < RADV_GS_COMPUTE_SHADERS; j++)
@@ -2641,14 +2667,14 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
          return result;
       }
       if (ps5_vertex_order)
-         radv_nir_lower_fs_vertex_order(fs, radv_get_num_raster_vertices_per_prim(stages, gfx_state));
+         radv_nir_lower_fs_vertex_order(fs, radv_get_num_raster_vertices_per_prim(stages, gfx_state), &vertex_tags);
    }
 
    if (stages[MESA_SHADER_FRAGMENT].nir) {
       unsigned num_raster_vertices_per_prim = radv_get_num_raster_vertices_per_prim(stages, gfx_state);
 
       NIR_PASS(_, stages[MESA_SHADER_FRAGMENT].nir, radv_nir_lower_fs_barycentric, gfx_state,
-               num_raster_vertices_per_prim, ps5_vertex_order);
+               num_raster_vertices_per_prim, ps5_vertex_order ? &vertex_tags : NULL);
 
       /* frag_depth = gl_FragCoord.z broadcasts to all samples of the fragment shader invocation,
        * so only optimize it away if we know there is only one sample per invocation.
@@ -2681,7 +2707,7 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
          }
       }
 
-      if (i == tag_stage && !radv_nir_export_vertex_tags(stages[i].nir, gfx_state->rs.provoking_vtx_last)) {
+      if (i == tag_stage && !radv_nir_export_vertex_tags(stages[i].nir, gfx_state->rs.provoking_vtx_last, &vertex_tags)) {
          fprintf(stderr, "radv/ps5: cannot compile %s interface: required barycentric vertex-order tags "
                          "could not be exported from the final position (driver limitation).\n",
                  mesa_shader_stage_name(stages[i].nir->info.stage));
@@ -3031,6 +3057,13 @@ radv_generate_graphics_pipeline_state(struct radv_device *device, const VkGraphi
    gfx_state->compilation_required = !radv_skip_graphics_pipeline_compile(device, pCreateInfo);
    if (gfx_state->compilation_required) {
       gfx_state->key = radv_generate_graphics_pipeline_key(device, pCreateInfo, &gfx_state->vk, needed_lib_flags);
+      /* This permission is hashed with the graphics state, so a fixed-ABI
+       * library result cannot alias a relocated monolithic pipeline. Shader
+       * objects zero-initialize their keys and never set this permission. */
+      gfx_state->key.gfx_state.ps5_relocate_vertex_tags =
+         device->compiler_info.ac->emulate_ps_strict_vertex_order &&
+         radv_graphics_can_relocate_vertex_tags(pipeline_type == RADV_PIPELINE_GRAPHICS_LIB,
+                                               libs_info != NULL, fast_linking_enabled);
 
       gfx_state->stages = calloc(MESA_VULKAN_SHADER_STAGES, sizeof(struct radv_shader_stage));
       if (!gfx_state->stages) {
