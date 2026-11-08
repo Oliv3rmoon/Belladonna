@@ -68,6 +68,12 @@ struct vk_sync_wait { struct radv_ps5_sync *sync; };
 enum vk_sync_wait_flags { VK_SYNC_WAIT_PENDING = 1, VK_SYNC_WAIT_ANY = 2 };
 #define radv_ps5_sync(p) (p)
 static struct radv_ps5_queue *radv_ps5_sync_queue(void) { return &queue; }
+/* Device-loss behavior is tested separately by test_queue_loss.py. */
+static bool radv_ps5_queue_is_lost(struct radv_ps5_queue *q) { (void)q; return false; }
+static bool radv_ps5_queue_check_progress(struct radv_ps5_queue *q, uint64_t seq, uint64_t completed,
+                                         uint64_t now, uint64_t *last, uint64_t *at) {
+    (void)q; (void)seq; (void)completed; (void)now; (void)last; (void)at; return true;
+}
 static uint64_t now_ns;
 static unsigned timed_waits;
 static uint64_t os_time_get_nano(void) { return now_ns; }

@@ -4,11 +4,14 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root"
 python3 ps5/tests/check-sync.py
+python3 ps5/tests/test_queue_loss.py
 python3 ps5/tests/test_submit_kick.py
+python3 ps5/tests/test_submission.py
+python3 ps5/tests/test_cs_dump.py
 python3 ps5/tests/test_videoout.py
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-"${CC:-cc}" -std=c11 -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC -Isrc \
+"${CC:-cc}" -std=c11 -D_GNU_SOURCE -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC -Isrc \
   ps5/tests/test-timeout-clock.c src/util/cnd_monotonic.c \
   src/c11/impl/threads_posix.c src/c11/impl/time.c -pthread \
   -o "$work/timeout-clock"

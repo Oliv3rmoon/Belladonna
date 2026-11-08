@@ -296,15 +296,83 @@ radv_ps5_cs_chain_dgc_ib(struct ac_cmdbuf *cs, uint64_t va, uint32_t cdw, uint64
    radv_ps5_cs_execute_ib(cs, NULL, 0, cdw, predicate);
 }
 
+/* A diagnostic can run while handling an allocation or GPU failure. Do not
+ * allocate, follow GPU addresses or print an unbounded command stream here. */
+#define RADV_PS5_DUMP_MAX_DW 4096u
+#define RADV_PS5_DUMP_MAX_CHUNKS 64u
+#define RADV_PS5_DUMP_MAX_TRACES 16u
+
 static void
-radv_ps5_cs_dump(struct ac_cmdbuf *cs, FILE *file, const int *trace_ids, int trace_id_count,
+radv_ps5_cs_dump_chunk(FILE *file, const uint32_t *words, uint32_t count, uint32_t capacity,
+                       uint32_t *remaining)
+{
+   if (count > capacity || (count && !words)) {
+      fprintf(file, "  invalid storage; recorded dwords were not read\n");
+      return;
+   }
+   const uint32_t shown = MIN2(count, *remaining);
+   for (uint32_t i = 0; i < shown; i++) {
+      if (i % 8 == 0)
+         fprintf(file, "  %08x:", i);
+      fprintf(file, " %08x", words[i]);
+      if (i % 8 == 7 || i + 1 == shown)
+         fprintf(file, "\n");
+   }
+   *remaining -= shown;
+   if (shown < count)
+      fprintf(file, "  %u dwords omitted (dump limit)\n", count - shown);
+}
+
+static void
+radv_ps5_cs_dump(struct ac_cmdbuf *base, FILE *file, const int *trace_ids, int trace_id_count,
                  enum radv_cs_dump_type type)
 {
-   (void)cs;
-   (void)file;
-   (void)trace_ids;
-   (void)trace_id_count;
-   (void)type;
+   if (!file)
+      return;
+   const char *name;
+   switch (type) {
+   case RADV_CS_DUMP_TYPE_PREAMBLE_IBS: name = "Preamble"; break;
+   case RADV_CS_DUMP_TYPE_MAIN_IBS: name = "Main"; break;
+   case RADV_CS_DUMP_TYPE_POSTAMBLE_IBS: name = "Postamble"; break;
+   case RADV_CS_DUMP_TYPE_CTX_ROLLS:
+      fprintf(file, "PS5 context-roll analysis is unavailable; request a command-stream dump instead\n");
+      return;
+   default:
+      fprintf(file, "PS5 command stream: unknown dump type %d\n", (int)type);
+      return;
+   }
+   struct radv_ps5_cs *const cs = radv_ps5_cs(base);
+   const unsigned saved = util_dynarray_num_elements(&cs->chunks, struct radv_ps5_cs_chunk);
+   fprintf(file, "%s PS5 command stream: status=%d ip=%u secondary=%u saved-chunks=%u current-dwords=%u\n",
+           name, (int)cs->status, (unsigned)cs->ip_type, cs->is_secondary, saved, cs->base.cdw);
+   if (trace_id_count > 0) {
+      if (!trace_ids) {
+         fprintf(file, "  trace IDs unavailable\n");
+      } else {
+         const unsigned shown = MIN2((unsigned)trace_id_count, RADV_PS5_DUMP_MAX_TRACES);
+         fprintf(file, "  trace IDs:");
+         for (unsigned i = 0; i < shown; i++)
+            fprintf(file, " %d", trace_ids[i]);
+         fprintf(file, "\n");
+         if (shown < (unsigned)trace_id_count)
+            fprintf(file, "  %u trace IDs omitted\n", (unsigned)trace_id_count - shown);
+      }
+   }
+   uint32_t remaining = RADV_PS5_DUMP_MAX_DW;
+   unsigned index = 0;
+   util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk) {
+      if (index == RADV_PS5_DUMP_MAX_CHUNKS)
+         break;
+      fprintf(file, "  chunk %u: dwords=%u capacity=%u%s\n", index, chunk->cdw, chunk->max_dw,
+              chunk->starts_submission ? " starts-submission" : "");
+      radv_ps5_cs_dump_chunk(file, chunk->words, chunk->cdw, chunk->max_dw, &remaining);
+      index++;
+   }
+   if (index < saved)
+      fprintf(file, "  %u saved chunks omitted (dump limit)\n", saved - index);
+   fprintf(file, "  current: dwords=%u capacity=%u%s\n", cs->base.cdw, cs->base.max_dw,
+           cs->buf_starts_submission ? " starts-submission" : "");
+   radv_ps5_cs_dump_chunk(file, cs->base.buf, cs->base.cdw, cs->base.max_dw, &remaining);
 }
 
 static void
@@ -362,6 +430,10 @@ radv_ps5_read_gpu_clock(void)
    const uint64_t va = (uint64_t)(uintptr_t)value;
 
    simple_mtx_lock(&queue->submit_lock);
+   if (radv_ps5_queue_is_lost(queue)) {
+      simple_mtx_unlock(&queue->submit_lock);
+      return 0;
+   }
    *value = UINT64_MAX;
    radv_ps5_cpu_flush((const void *)value, sizeof(*value));
    words[0] = PKT3(PKT3_RELEASE_MEM, 6, 0);
@@ -391,6 +463,9 @@ radv_ps5_read_gpu_clock(void)
 static void
 radv_ps5_queue_retire(struct radv_ps5_queue *queue)
 {
+   /* Device loss is not proof that the GPU stopped reading command memory. */
+   if (radv_ps5_queue_is_lost(queue))
+      return;
    const uint64_t completed = radv_ps5_queue_poll(queue);
    while (queue->in_flight_count) {
       struct radv_ps5_in_flight *const oldest = &queue->in_flight[queue->in_flight_first];
@@ -458,36 +533,89 @@ radv_ps5_queue_claim(struct radv_ps5_queue *queue, uint32_t count, uint64_t seq)
  * to the next such place. */
 struct radv_ps5_unit {
    unsigned first_piece;
-   uint32_t words;
+   uint64_t words;
    /* The unit starts an AGC submission after the first. */
    bool starts_part;
 };
 
 /* The words of a stream in submission order, as chunks (the current one last). */
-static void
+static bool
 radv_ps5_stream_pieces(const struct radv_ps5_cs *cs, struct util_dynarray *pieces)
 {
    util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk) {
-      if (chunk->cdw)
-         util_dynarray_append(pieces, *chunk);
-      else if (chunk->starts_submission)
-         util_dynarray_append(pieces, ((struct radv_ps5_cs_chunk){.starts_submission = true}));
+      if (!chunk->cdw && !chunk->starts_submission)
+         continue;
+      struct radv_ps5_cs_chunk *slot = util_dynarray_grow(pieces, struct radv_ps5_cs_chunk, 1);
+      if (!slot)
+         return false;
+      *slot = *chunk;
    }
-   util_dynarray_append(pieces, ((struct radv_ps5_cs_chunk){
-                                   .words = cs->base.buf,
-                                   .cdw = cs->base.cdw,
-                                   .max_dw = cs->base.max_dw,
-                                   .starts_submission = cs->buf_starts_submission,
-                                }));
+   struct radv_ps5_cs_chunk *slot = util_dynarray_grow(pieces, struct radv_ps5_cs_chunk, 1);
+   if (!slot)
+      return false;
+   *slot = (struct radv_ps5_cs_chunk){
+      .words = cs->base.buf, .cdw = cs->base.cdw, .max_dw = cs->base.max_dw,
+      .starts_submission = cs->buf_starts_submission,
+   };
+   return true;
 }
 
-static uint32_t
+static uint64_t
 radv_ps5_count_streams(struct ac_cmdbuf **streams, unsigned count)
 {
-   uint32_t words = 0;
-   for (unsigned i = 0; i < count; i++)
-      words += radv_ps5_cs_words(radv_ps5_cs(streams[i]));
+   uint64_t words = 0;
+   for (unsigned i = 0; i < count; i++) {
+      const struct radv_ps5_cs *cs = radv_ps5_cs(streams[i]);
+      util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk)
+         words += chunk->cdw;
+      words += cs->base.cdw;
+   }
    return words;
+}
+
+/* Every stream that contributes state must be valid, not just the application's
+ * primary commands. Failed preambles otherwise leave the GPU partly configured. */
+static VkResult
+radv_ps5_validate_streams(struct ac_cmdbuf **streams, unsigned count)
+{
+   for (unsigned i = 0; i < count; i++) {
+      const struct radv_ps5_cs *cs = radv_ps5_cs(streams[i]);
+      if (cs->status != VK_SUCCESS)
+         return cs->status;
+   }
+   return VK_SUCCESS;
+}
+
+/* Plan without narrowing word counts until the whole allocation fits. A
+ * single unsplittable unit must fit AGC, including its replayed preamble. */
+static bool
+radv_ps5_plan_units(struct util_dynarray *units, uint64_t preamble_words,
+                    uint32_t *word_count, unsigned *part_count)
+{
+   const uint64_t room = RADV_PS5_SUBMIT_MAX_DW - RADV_PS5_COMPLETION_WORDS;
+   if (preamble_words > room)
+      return false;
+   uint64_t count = preamble_words + RADV_PS5_COMPLETION_WORDS;
+   uint64_t fill = preamble_words;
+   unsigned parts = 1;
+   util_dynarray_foreach (units, struct radv_ps5_unit, unit) {
+      unit->starts_part = false;
+      if (unit->words > room - preamble_words)
+         return false;
+      if (fill > preamble_words && unit->words > room - fill) {
+         unit->starts_part = true;
+         count += preamble_words;
+         fill = preamble_words;
+         parts++;
+      }
+      fill += unit->words;
+      count += unit->words;
+      if (count > UINT32_MAX)
+         return false;
+   }
+   *word_count = (uint32_t)count;
+   *part_count = parts;
+   return true;
 }
 
 static uint32_t *
@@ -496,10 +624,12 @@ radv_ps5_copy_streams(uint32_t *at, struct ac_cmdbuf **streams, unsigned count)
    for (unsigned i = 0; i < count; i++) {
       const struct radv_ps5_cs *const cs = radv_ps5_cs(streams[i]);
       util_dynarray_foreach (&cs->chunks, struct radv_ps5_cs_chunk, chunk) {
-         memcpy(at, chunk->words, (size_t)chunk->cdw * sizeof(uint32_t));
+         if (chunk->cdw)
+            memcpy(at, chunk->words, (size_t)chunk->cdw * sizeof(uint32_t));
          at += chunk->cdw;
       }
-      memcpy(at, cs->base.buf, (size_t)cs->base.cdw * sizeof(uint32_t));
+      if (cs->base.cdw)
+         memcpy(at, cs->base.buf, (size_t)cs->base.cdw * sizeof(uint32_t));
       at += cs->base.cdw;
    }
    return at;
@@ -537,36 +667,22 @@ radv_ps5_note_submission(uint32_t words, uint64_t claim_ns, uint64_t copy_ns)
    radv_ps5_submit_window.window_start = now;
 }
 
+/* Under submit_lock; publish cached register state only after native success. */
 static VkResult
-radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_submit_info *submit, uint32_t wait_count,
-                   const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)
+radv_ps5_prepare_tess(struct radv_ps5_ctx *ctx, struct radv_ps5_queue *queue)
 {
-   struct radv_ps5_ctx *const ctx = (struct radv_ps5_ctx *)rctx;
-   struct radv_ps5_queue *const queue = ctx->ws->queue;
-
-   if (submit->ip_type != AMD_IP_GFX)
-      return VK_ERROR_FEATURE_NOT_PRESENT;
-   for (unsigned i = 0; i < submit->cs_count; i++) {
-      if (radv_ps5_cs(submit->cs_array[i])->status != VK_SUCCESS)
-         return radv_ps5_cs(submit->cs_array[i])->status;
-   }
-
-   /* Waits need only their signals submitted: this queue runs in order. */
-   uint64_t depends = 0;
-   VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, &depends);
-   if (result != VK_SUCCESS)
-      return result;
-
-   simple_mtx_lock(&queue->submit_lock);
    /* AGC owns the tessellation factor ring's registers: the ring is handed to
     * it, after the GPU has finished with the one it held. */
    if (ctx->tess_factor_ring_va && (ctx->tess_factor_ring_va != queue->tess_factor_ring_va ||
                                     ctx->tess_factor_ring_size != queue->tess_factor_ring_size)) {
-      radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE);
+      if (!radv_ps5_queue_wait_seq(queue, queue->submitted_seq, OS_TIMEOUT_INFINITE))
+         return VK_ERROR_DEVICE_LOST;
       const int set = radv_ps5_set_tess_factor_ring(ctx->tess_factor_ring_va, ctx->tess_factor_ring_size);
-      if (set != 0)
+      if (set != 0) {
          fprintf(stderr, "radv/ps5: sceAgcDriverSetTFRing(0x%llx, %u) failed: 0x%08x\n",
                  (unsigned long long)ctx->tess_factor_ring_va, ctx->tess_factor_ring_size, (unsigned)set);
+         return VK_ERROR_DEVICE_LOST;
+      }
       queue->tess_factor_ring_va = ctx->tess_factor_ring_va;
       queue->tess_factor_ring_size = ctx->tess_factor_ring_size;
    }
@@ -576,9 +692,52 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
       const uint32_t param = ctx->ws->info.hs_offchip_param;
       const int set = radv_ps5_set_hs_offchip_param(G_03093C_OFFCHIP_GRANULARITY_GFX103(param),
                                                     G_03093C_OFFCHIP_BUFFERING_GFX103(param));
-      if (set != 0)
+      if (set != 0) {
          fprintf(stderr, "radv/ps5: sceAgcDriverSetHsOffchipParam failed: 0x%08x\n", (unsigned)set);
+         return VK_ERROR_DEVICE_LOST;
+      }
       queue->hs_offchip_param_set = true;
+   }
+   return VK_SUCCESS;
+}
+
+static VkResult
+radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_submit_info *submit, uint32_t wait_count,
+                   const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)
+{
+   struct radv_ps5_ctx *const ctx = (struct radv_ps5_ctx *)rctx;
+   struct radv_ps5_queue *const queue = ctx->ws->queue;
+
+   if (submit->ip_type != AMD_IP_GFX)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   struct ac_cmdbuf **streams[] = {submit->cs_array, submit->initial_preamble_cs,
+                                  submit->continue_preamble_cs, submit->postamble_cs};
+   const unsigned counts[] = {submit->cs_count, submit->initial_preamble_count,
+                              submit->continue_preamble_count, submit->postamble_count};
+   for (unsigned i = 0; i < ARRAY_SIZE(streams); i++) {
+      const VkResult status = radv_ps5_validate_streams(streams[i], counts[i]);
+      if (status != VK_SUCCESS)
+         return status;
+   }
+   if (submit->postamble_count > UINT32_MAX - submit->cs_count)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+
+   /* Waits need only their signals submitted: this queue runs in order. */
+   uint64_t depends = 0;
+   VkResult result = radv_ps5_sync_wait_submitted(wait_count, waits, &depends);
+   if (result != VK_SUCCESS)
+      return result;
+
+   simple_mtx_lock(&queue->submit_lock);
+   if (radv_ps5_queue_is_lost(queue)) {
+      simple_mtx_unlock(&queue->submit_lock);
+      return VK_ERROR_DEVICE_LOST;
+   }
+   result = radv_ps5_prepare_tess(ctx, queue);
+   if (result != VK_SUCCESS) {
+      radv_ps5_queue_set_lost(queue);
+      simple_mtx_unlock(&queue->submit_lock);
+      return result;
    }
    if (submit->cs_count == 0) {
       /* Nothing for the GPU: the signals follow what was submitted before. */
@@ -593,71 +752,72 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
     * completion. The streams and postambles are cut into units; units go
     * into one AGC submission as long as they fit, and each further AGC
     * submission starts with the preambles again. */
-   const uint32_t preamble_words = radv_ps5_count_streams(submit->initial_preamble_cs, submit->initial_preamble_count);
-   struct util_dynarray pieces, units;
+   const uint64_t preamble_words = radv_ps5_count_streams(submit->initial_preamble_cs, submit->initial_preamble_count);
+   struct util_dynarray pieces, units, starts;
    util_dynarray_init(&pieces, NULL);
    util_dynarray_init(&units, NULL);
+   util_dynarray_init(&starts, NULL);
    for (unsigned i = 0; i < submit->cs_count + submit->postamble_count; i++) {
       struct ac_cmdbuf *const stream =
          i < submit->cs_count ? submit->cs_array[i] : submit->postamble_cs[i - submit->cs_count];
       const unsigned first = util_dynarray_num_elements(&pieces, struct radv_ps5_cs_chunk);
-      radv_ps5_stream_pieces(radv_ps5_cs(stream), &pieces);
+      if (!radv_ps5_stream_pieces(radv_ps5_cs(stream), &pieces))
+         goto host_memory_failure;
       const unsigned end = util_dynarray_num_elements(&pieces, struct radv_ps5_cs_chunk);
       for (unsigned p = first; p < end; p++) {
          struct radv_ps5_cs_chunk *const piece = util_dynarray_element(&pieces, struct radv_ps5_cs_chunk, p);
-         if (p == first || piece->starts_submission)
-            util_dynarray_append(&units, ((struct radv_ps5_unit){.first_piece = p}));
+         if (p == first || piece->starts_submission) {
+            struct radv_ps5_unit *unit = util_dynarray_grow(&units, struct radv_ps5_unit, 1);
+            if (!unit)
+               goto host_memory_failure;
+            *unit = (struct radv_ps5_unit){.first_piece = p};
+         }
          util_dynarray_last_ptr(&units, struct radv_ps5_unit)->words += piece->cdw;
       }
    }
 
    /* Plan: which unit starts each AGC submission, and the words in all. */
    const unsigned unit_count = util_dynarray_num_elements(&units, struct radv_ps5_unit);
-   const uint32_t room = RADV_PS5_SUBMIT_MAX_DW - RADV_PS5_COMPLETION_WORDS;
-   uint32_t count = preamble_words + RADV_PS5_COMPLETION_WORDS;
-   uint32_t fill = preamble_words;
-   bool too_large = false;
-   for (unsigned u = 0; u < unit_count; u++) {
-      struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
-      if (preamble_words + unit->words > room)
-         too_large = true;
-      if (fill > preamble_words && fill + unit->words > room) {
-         unit->starts_part = true;
-         count += preamble_words;
-         fill = preamble_words;
-      }
-      fill += unit->words;
-      count += unit->words;
+   uint32_t count;
+   unsigned parts;
+   if (!radv_ps5_plan_units(&units, preamble_words, &count, &parts)) {
+      fprintf(stderr, "radv/ps5: submission exceeds the AGC unit or total word limit\n");
+      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      goto cleanup;
    }
-
+   /* All CPU staging allocations precede the GPU ring claim. On OOM no
+    * unsubmitted claim is left behind waiting for an impossible completion. */
+   uint32_t *part_starts = util_dynarray_resize(&starts, uint32_t, parts);
+   if (!part_starts)
+      goto host_memory_failure;
+   part_starts[0] = 0;
+   unsigned part = 1;
+   if (radv_ps5_queue_is_lost(queue)) {
+      result = VK_ERROR_DEVICE_LOST;
+      goto cleanup;
+   }
    const uint64_t seq = queue->submitted_seq + 1;
    const uint64_t claim_start = os_time_get_nano();
-   uint32_t *const words = too_large ? NULL : radv_ps5_queue_claim(queue, count, seq);
+   uint32_t *const words = radv_ps5_queue_claim(queue, count, seq);
    const uint64_t copy_start = os_time_get_nano();
    if (!words) {
-      simple_mtx_unlock(&queue->submit_lock);
-      util_dynarray_fini(&pieces);
-      util_dynarray_fini(&units);
-      if (too_large)
-         fprintf(stderr, "radv/ps5: a submission holds more words between two splits than one AGC submission can\n");
-      return VK_ERROR_DEVICE_LOST;
+      result = radv_ps5_queue_is_lost(queue) ? VK_ERROR_DEVICE_LOST : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      goto cleanup;
    }
 
-   struct util_dynarray starts;
-   util_dynarray_init(&starts, NULL);
-   util_dynarray_append(&starts, 0u);
    uint32_t *at = radv_ps5_copy_streams(words, submit->initial_preamble_cs, submit->initial_preamble_count);
    for (unsigned u = 0; u < unit_count; u++) {
       const struct radv_ps5_unit *const unit = util_dynarray_element(&units, struct radv_ps5_unit, u);
       if (unit->starts_part) {
-         util_dynarray_append(&starts, (uint32_t)(at - words));
+         part_starts[part++] = (uint32_t)(at - words);
          at = radv_ps5_copy_streams(at, submit->initial_preamble_cs, submit->initial_preamble_count);
       }
       const unsigned end = u + 1 < unit_count ? util_dynarray_element(&units, struct radv_ps5_unit, u + 1)->first_piece
                                               : util_dynarray_num_elements(&pieces, struct radv_ps5_cs_chunk);
       for (unsigned p = unit->first_piece; p < end; p++) {
          const struct radv_ps5_cs_chunk *const piece = util_dynarray_element(&pieces, struct radv_ps5_cs_chunk, p);
-         memcpy(at, piece->words, (size_t)piece->cdw * sizeof(uint32_t));
+         if (piece->cdw)
+            memcpy(at, piece->words, (size_t)piece->cdw * sizeof(uint32_t));
          at += piece->cdw;
       }
    }
@@ -668,10 +828,18 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
    util_dynarray_fini(&units);
 
    const uint64_t copy_end = os_time_get_nano();
+   if (radv_ps5_queue_is_lost(queue)) {
+      result = VK_ERROR_DEVICE_LOST;
+      goto cleanup;
+   }
    p_atomic_set(&queue->submitted_seq, seq);
    int submitted = 0;
-   const unsigned parts = util_dynarray_num_elements(&starts, uint32_t);
+   assert(part == parts);
    for (unsigned i = 0; i < parts && submitted == 0; i++) {
+      if (radv_ps5_queue_is_lost(queue)) {
+         submitted = -1;
+         break;
+      }
       const uint32_t start = *util_dynarray_element(&starts, uint32_t, i);
       const uint32_t end = i + 1 < parts ? *util_dynarray_element(&starts, uint32_t, i + 1) : count;
       submitted = radv_ps5_submit(words + start, end - start, queue->marker, (uint32_t)seq);
@@ -679,14 +847,27 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
    util_dynarray_fini(&starts);
    radv_ps5_record_submission(queue, count, parts, wait_count, signal_count, submit->queue_index, depends);
    radv_ps5_note_submission(count, copy_start - claim_start, copy_end - copy_start);
+   if (submitted != 0)
+      radv_ps5_queue_set_lost(queue);
    simple_mtx_unlock(&queue->submit_lock);
    if (submitted != 0) {
       fprintf(stderr, "radv/ps5: GPU submission failed: 0x%08x\n", (unsigned)submitted);
       return VK_ERROR_DEVICE_LOST;
    }
+   if (radv_ps5_queue_is_lost(queue))
+      return VK_ERROR_DEVICE_LOST;
    ctx->queue_used[submit->ip_type][submit->queue_index] = true;
    radv_ps5_sync_signal_seq(signal_count, signals, seq);
    return VK_SUCCESS;
+
+host_memory_failure:
+   result = VK_ERROR_OUT_OF_HOST_MEMORY;
+cleanup:
+   util_dynarray_fini(&starts);
+   util_dynarray_fini(&units);
+   util_dynarray_fini(&pieces);
+   simple_mtx_unlock(&queue->submit_lock);
+   return result;
 }
 
 void
