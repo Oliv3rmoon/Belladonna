@@ -656,7 +656,7 @@ VkResult radv_graphics_shaders_compile(const struct radv_compiler_info *compiler
                                    struct radv_shader_binary **gs_copy_binary,
                                    struct radv_gs_compute_binaries *gs_compute);
 
-void radv_graphics_shaders_create(struct radv_device *device, struct vk_pipeline_cache *cache, bool skip_shaders_cache,
+VkResult radv_graphics_shaders_create(struct radv_device *device, struct vk_pipeline_cache *cache, bool skip_shaders_cache,
                                   struct radv_shader **shaders, struct radv_shader_binary **binaries,
                                   struct radv_shader_debug_info *debug, struct radv_shader **gs_copy_shader,
                                   struct radv_shader_binary *gs_copy_binary,

@@ -25,7 +25,7 @@ def block(source, start):
     return source[start:end]
 
 # Capture each statement and its immediate error guard, stopping before create.
-calls = list(re.finditer(r'(?:const VkResult (?:compile_result|result) = )?radv_graphics_shaders_compile\(', objects))
+calls = list(re.finditer(r'(?:(?:const )?VkResult (?:compile_result|result) = )?radv_graphics_shaders_compile\(', objects))
 assert len(calls) == 4
 regions = []
 for i, m in enumerate(calls):
@@ -39,7 +39,7 @@ for i, m in enumerate(calls):
         regions.append(objects[m.start():end] + 'radv_graphics_shaders_create(device); return VK_SUCCESS;')
 
 start = pipeline.index('result = radv_graphics_shaders_compile(compiler_info, cache, stages,')
-end = pipeline.index('   radv_graphics_shaders_create(', start)
+end = pipeline.index('   result = radv_graphics_shaders_create(', start)
 pipeline_guard = pipeline[start:end]
 cleanup_start = pipeline.index('compile_done:', end)
 cleanup_end = pipeline.index('\ndone:', cleanup_start)
@@ -79,7 +79,7 @@ static void tracked_free(void *p) {if(p){freed++;free(p);}}
 #define free tracked_free
 static VkResult radv_graphics_shaders_compile(const void *info, ...) {(void)info;compiles++;return VK_ERROR_UNKNOWN;}
 /* Old-style declarations deliberately accept each actual API argument list. */
-static void radv_graphics_shaders_create(const void *device, ...) {(void)device;creates++;}
+static VkResult radv_graphics_shaders_create(const void *device, ...) {(void)device;creates++;return VK_SUCCESS;}
 static bool radv_can_dump_shader_stats(const void *a,const void *b) {(void)a;(void)b;return false;}
 static void radv_dump_shader_stats(const void*a,const void*b,const void*c,FILE*d) {(void)a;(void)b;(void)c;(void)d;}
 static void cache_insert(void) {cache_writes++;}

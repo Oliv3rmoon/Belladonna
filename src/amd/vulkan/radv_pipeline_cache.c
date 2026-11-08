@@ -51,13 +51,8 @@ radv_shader_destroy(struct vk_device *_device, struct vk_pipeline_cache_object *
    radv_free_shader_memory(device, shader->alloc);
 
    free(shader->code);
-   free(shader->dbg.spirv);
-   free(shader->dbg.nir_string);
-   free(shader->dbg.disasm_string);
-   free(shader->dbg.ir_string);
-   free(shader->dbg.args_string);
-   free(shader->dbg.statistics);
-   free(shader->dbg.debug_info);
+   radv_shader_debug_info_finish(&shader->dbg);
+   simple_mtx_destroy(&shader->replay_mtx);
 
    vk_pipeline_cache_object_finish(&shader->base);
    free(shader);
@@ -203,6 +198,8 @@ radv_shader_create(struct radv_device *device, struct vk_pipeline_cache *cache, 
    if (radv_is_cache_disabled(&device->compiler_info, cache) || skip_cache || (dbg && dbg->dump_shader)) {
       struct radv_shader *shader;
       radv_shader_create_uncached(device, binary, false, NULL, dbg, &shader);
+      if (!shader)
+         return NULL;
       /* radv_parse_binary_debug_info() might have been done earlier by radv_shader_dump_asm(). Skip it in that case to
        * avoid memory leaks. */
       if (!dbg || (!dbg->statistics && !dbg->ir_string && !dbg->disasm_string && !dbg->debug_info_count))

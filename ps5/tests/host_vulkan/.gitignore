@@ -1,3 +1,7 @@
 /results-*/
 /pipeline_api
 /shaders/*.spv
+/allocator_api
+
+/shader_oom_api
+/fail_shader_calloc.so
