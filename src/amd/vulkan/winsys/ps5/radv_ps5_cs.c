@@ -200,7 +200,7 @@ radv_ps5_cs_add_buffer(struct ac_cmdbuf *cs, struct radeon_winsys_bo *bo)
    (void)bo;
 }
 
-static uint32_t
+static uint64_t
 radv_ps5_cs_words(const struct radv_ps5_cs *cs)
 {
    return cs->words_in_chunks + cs->base.cdw;
@@ -211,8 +211,13 @@ static void
 radv_ps5_cs_append(struct radv_ps5_cs *cs, const uint32_t *words, uint32_t count)
 {
    while (count && cs->status == VK_SUCCESS) {
-      if (cs->base.cdw == cs->base.max_dw)
+      if (cs->base.cdw == cs->base.max_dw) {
          radv_ps5_cs_grow(&cs->base, MIN2(count, RADV_PS5_CS_MAX_CHUNK_DW - 16));
+         /* Failed growth rewinds the old chunk for error handling. It does
+          * not authorize another copy into that storage. */
+         if (cs->status != VK_SUCCESS)
+            return;
+      }
       const uint32_t room = cs->base.max_dw - cs->base.cdw;
       const uint32_t n = MIN2(room, count);
       memcpy(cs->base.buf + cs->base.cdw, words, (size_t)n * sizeof(uint32_t));
