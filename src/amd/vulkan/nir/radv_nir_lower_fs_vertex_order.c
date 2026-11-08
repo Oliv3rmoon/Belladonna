@@ -17,7 +17,7 @@
  * rest follow it in the primitive's order.
  *
  * Each tag is a hash of the vertex's clip-space position, so it tells the three vertices of any primitive that has an area
- * apart (the first hash tried cancelled the sign bit of (-1, -1) and (1, 1): the CTS's own quad found it). Two driver-owned locations carry them, the last two a varying can use; a program using them as well loses them.
+ * apart (the first hash tried cancelled the sign bit of (-1, -1) and (1, 1): the CTS's own quad found it). Two locations carry them, the last two a varying can use. The compiler rejects interfaces that overlap them before rewriting application IO.
  */
 
 #include "nir/nir.h"
@@ -76,10 +76,37 @@ static bool
 has_per_vertex_inputs(nir_shader *nir)
 {
    nir_foreach_shader_in_variable (var, nir) {
-      if (var->data.per_vertex && !is_tag_location(var->data.location))
+      if (var->data.per_vertex)
          return true;
    }
    return false;
+}
+
+/* Inspect application IO before creating the driver's variables. Per-vertex
+ * fragment arrays carry the primitive's vertices in their outer dimension;
+ * that dimension does not consume additional varying locations. */
+int
+radv_nir_vertex_tags_overlap(const nir_shader *nir, nir_variable_mode mode)
+{
+   nir_foreach_variable_with_modes (var, nir, mode) {
+      if (var->data.location < VARYING_SLOT_VAR0 || var->data.patch)
+         continue;
+      const struct glsl_type *type = var->type;
+      if (nir_is_arrayed_io(var, nir->info.stage))
+         type = glsl_get_array_element(type);
+      const unsigned slots = nir_variable_count_slots(var, type);
+      for (unsigned tag = PS5_TAG_FLAT_LOCATION; tag <= PS5_TAG_VERTEX_LOCATION; tag++) {
+         if (var->data.location <= tag && tag - var->data.location < slots)
+            return tag - VARYING_SLOT_VAR0;
+      }
+   }
+   return -1;
+}
+
+bool
+radv_nir_fs_needs_vertex_tags(nir_shader *fs)
+{
+   return has_per_vertex_inputs(fs) || uses_barycentric_coord(fs);
 }
 
 /* How many vertices the rasterized primitive has: the pipeline's topology when it is known, the hardware's primitive type
@@ -226,12 +253,6 @@ radv_nir_lower_fs_vertex_order(nir_shader *fs, unsigned num_raster_vertices_per_
 
    nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
    return true;
-}
-
-bool
-radv_nir_ps5_vertex_order_enabled(nir_shader *fs)
-{
-   return find_variable(fs, nir_var_shader_in, PS5_TAG_FLAT_LOCATION) != NULL;
 }
 
 /* The pre-rasterization stage's half: both tags are the same hash of the vertex's clip-space position, written at the end
