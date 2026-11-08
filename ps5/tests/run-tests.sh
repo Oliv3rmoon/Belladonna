@@ -7,6 +7,7 @@ python3 ps5/tests/check-sync.py
 python3 ps5/tests/test_queue_loss.py
 python3 ps5/tests/test_submit_kick.py
 python3 ps5/tests/test_submission.py
+python3 ps5/tests/test_ring_claim.py
 python3 ps5/tests/test_cs_recording.py
 python3 ps5/tests/test_cs_failure.py
 python3 ps5/tests/test_cs_failure.py --non-ps5
