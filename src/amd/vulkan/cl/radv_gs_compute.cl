@@ -72,15 +72,21 @@ radv_gs_compute_setup(global struct radv_gs_compute_setup *s)
    uint64_t prims =
       vertex_count <= INT32_MAX ? u_decomposed_prims_for_vertices(s->prim, vertex_count) : 0;
    uint64_t input_prims = prims * instance_count;
-   uint64_t vs_B = (uint64_t)vertex_count * instance_count * util_bitcount64(s->vs_outputs) * 16;
-   uint64_t count_B = input_prims * p->count_buffer_stride;
-   uint64_t index_B = shape == POLY_GS_SHAPE_DYNAMIC_INDEXED ? input_prims * s->max_indices * 4 : 0;
+   /* Even 64-bit products can wrap for a 32-bit vertex/instance count pair.
+    * Bound the primitive count before multiplying by strides or amplification.
+    * Once this fits, at most six input vertices per primitive remain, so the
+    * vertex, count and index byte products below also fit in 64 bits. */
+   const bool counts_fit = vertex_count <= INT32_MAX &&
+                           input_prims <= UINT32_MAX / max(s->max_indices, 1u);
+   uint64_t vs_B = counts_fit ? (uint64_t)vertex_count * instance_count * util_bitcount64(s->vs_outputs) * 16 : 0;
+   uint64_t count_B = counts_fit ? input_prims * p->count_buffer_stride : 0;
+   uint64_t index_B = counts_fit && shape == POLY_GS_SHAPE_DYNAMIC_INDEXED ? input_prims * s->max_indices * 4 : 0;
 
    /* After tessellation, the domain points went to the guard if the heap
     * overflowed: nothing reads them. */
    uint vs_offs = 0, count_offs = 0, index_offs = 0;
-   bool ok = !heap_overflowed(heap) && vertex_count && instance_count && vertex_count <= INT32_MAX &&
-             input_prims * max(s->max_indices, 1u) <= UINT32_MAX && heap_alloc(heap, vs_B, &vs_offs) &&
+   bool ok = !heap_overflowed(heap) && vertex_count && instance_count && counts_fit &&
+             heap_alloc(heap, vs_B, &vs_offs) &&
              (!count_B || heap_alloc(heap, count_B, &count_offs)) &&
              (!index_B || heap_alloc(heap, index_B, &index_offs));
    if (!ok) {

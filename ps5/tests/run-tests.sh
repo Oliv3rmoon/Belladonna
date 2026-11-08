@@ -8,7 +8,14 @@ python3 ps5/tests/test_queue_loss.py
 python3 ps5/tests/test_submit_kick.py
 python3 ps5/tests/test_submission.py
 python3 ps5/tests/test_cs_dump.py
+python3 ps5/tests/test_gpu_clock.py
+python3 ps5/tests/test_graphics_upload.py
+python3 ps5/tests/test_gs_setup.py
+python3 ps5/tests/test_query_bounds.py
+python3 ps5/tests/test_allocator.py
+python3 ps5/tests/test_allocator.py --host
 python3 ps5/tests/test_videoout.py
+python3 ps5/tests/test_videoout_creation.py
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "${CC:-cc}" -std=c11 -D_GNU_SOURCE -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC -Isrc \

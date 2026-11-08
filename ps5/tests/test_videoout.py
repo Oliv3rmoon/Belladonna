@@ -8,6 +8,7 @@ console timing is simulated. --source accepts an old source for negative control
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -36,6 +37,7 @@ PREAMBLE = r'''
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #define MIN2(a,b) ((a) < (b) ? (a) : (b))
 #define VIDEOOUT_BUFFERS 5
+#define VIDEOOUT_SIZES 3
 #define PS5_VIDEO_OUT_FLIP_VSYNC 1
 #define PS5_VIDEO_OUT_FLIP_STATUS_WORDS 16
 #define PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT 3
@@ -48,6 +50,7 @@ PREAMBLE = r'''
 #define VK_ERROR_OUT_OF_HOST_MEMORY -1
 #define VK_TRUE 1
 #define thrd_success 0
+#define thrd_timedout 4
 typedef int VkResult;
 typedef int VkFence;
 typedef int VkPresentRegionKHR;
@@ -71,11 +74,14 @@ struct wsi_videoout_swapchain {
     bool retired;
     VkResult status;
     uint32_t in_flight;
+    uint64_t completed_present_id;
+    struct { uint64_t id; int64_t argument; } presents[5];
 };
 struct wsi_videoout_present {
     struct wsi_videoout_swapchain *chain;
     uint32_t buffer;
     VkFence fence;
+    uint64_t present_id;
 };
 struct wsi_videoout_output {
     mtx_t lock;
@@ -87,12 +93,16 @@ struct wsi_videoout_output {
     struct { int64_t argument; bool held, pending; } buffer[15];
     bool thread_started;
     thrd_t thread;
-    struct wsi_videoout_present queue[10];
+    struct wsi_videoout_present queue[QUEUE_CAPACITY];
     uint32_t queue_head, queue_count;
 };
 static struct wsi_videoout_output videoout_output;
 static VkResult fence_result;
 static int flip_result, flips, fence_waits, mono_waits, realtime_waits;
+static int status_result, vblank_result, vblank_waits;
+static VkResult semaphore_result;
+static bool retire_during_semaphore;
+static uint64_t semaphore_elapsed, show_at;
 static uint64_t now_ns;
 static int64_t shown;
 static void mtx_lock(mtx_t *m) {}
@@ -105,7 +115,9 @@ static int cnd_timedwait(void *c, mtx_t *m, const struct timespec *t) {
     realtime_waits++; now_ns += 1000000; return 0;
 }
 static int u_cnd_monotonic_timedwait(void *c, mtx_t *m, const struct timespec *t) {
-    mono_waits++; now_ns = (uint64_t)t->tv_sec * 1000000000 + t->tv_nsec; return 0;
+    mono_waits++; now_ns = (uint64_t)t->tv_sec * 1000000000 + t->tv_nsec;
+    if (show_at && now_ns >= show_at) shown = videoout_output.flip_argument;
+    return thrd_timedout;
 }
 static uint64_t os_time_get_nano(void) { return now_ns; }
 static uint64_t os_time_get_absolute_timeout(uint64_t t) {
@@ -116,13 +128,18 @@ static int sceVideoOutSubmitFlip(int h, int32_t b, uint32_t m, int64_t a) {
     flips++; return flip_result;
 }
 static int sceVideoOutGetFlipStatus(int h, uint64_t *s) {
-    s[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT] = shown; return 0;
+    s[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT] = shown; return status_result;
 }
-static int sceVideoOutWaitVblank(int h) { now_ns += 1000000; return 0; }
+static int sceVideoOutWaitVblank(int h) { vblank_waits++; now_ns += 16666667; return vblank_result; }
 static VkResult wait_fence(int d, int n, const VkFence *f, int all, uint64_t t) {
     fence_waits++; return fence_result;
 }
 static const struct wsi_device device = { .WaitForFences = wait_fence };
+static VkResult wsi_swapchain_wait_for_present_semaphore(struct wsi_swapchain *c, uint64_t id, uint64_t timeout) {
+    now_ns += semaphore_elapsed;
+    if (retire_during_semaphore) ((struct wsi_videoout_swapchain *)c)->retired = true;
+    return semaphore_result;
+}
 '''
 
 TESTS = r'''
@@ -134,6 +151,8 @@ static void reset(struct wsi_videoout_swapchain *chain) {
     videoout_output.set_count = 1;
     fence_result = VK_SUCCESS; flip_result = 0;
     flips = fence_waits = mono_waits = realtime_waits = 0;
+    status_result = vblank_result = vblank_waits = 0;
+    semaphore_result = VK_SUCCESS; semaphore_elapsed = show_at = 0; retire_during_semaphore = false;
     now_ns = 1000000000; shown = 0;
 }
 static void enqueue(struct wsi_videoout_swapchain *chain, unsigned buffer) {
@@ -189,7 +208,100 @@ int main(int argc, char **argv) {
         uint32_t index = UINT32_MAX;
         VkAcquireNextImageInfoKHR info = { .timeout = 0 };
         assert(videoout_swapchain_acquire_next_image(&chain.base, &info, &index) == VK_ERROR_OUT_OF_DATE_KHR);
-        assert(videoout_swapchain_queue_present(&chain.base, 0, 0, NULL) == VK_ERROR_OUT_OF_DATE_KHR);
+        videoout_output.buffer[0].held = true; /* acquired before retirement */
+        assert(videoout_swapchain_queue_present(&chain.base, 0, 42, NULL) == VK_SUCCESS);
+        assert(!videoout_output.buffer[0].held && videoout_output.buffer[0].pending);
+        videoout_flip_thread(NULL);
+        assert(flips == 1 && chain.in_flight == 0);
+    } else if (!strcmp(argv[1], "present-wait-display")) {
+        assert(videoout_swapchain_queue_present(&chain.base, 0, 42, NULL) == VK_SUCCESS);
+        /* GPU semaphore success alone is not presentation completion. */
+        assert(videoout_swapchain_wait_for_present(&chain.base, 42, 0) == VK_TIMEOUT);
+        videoout_flip_thread(NULL);
+        assert(videoout_swapchain_wait_for_present(&chain.base, 42, 0) == VK_TIMEOUT);
+        shown = 1;
+        assert(videoout_swapchain_wait_for_present(&chain.base, 42, 0) == VK_SUCCESS);
+        assert(now_ns == 1000000000 && mono_waits == 0 && vblank_waits == 0);
+    } else if (!strcmp(argv[1], "present-wait-time-budget")) {
+        assert(videoout_swapchain_queue_present(&chain.base, 0, 42, NULL) == VK_SUCCESS);
+        videoout_flip_thread(NULL);
+        semaphore_elapsed = 4000000;
+        assert(videoout_swapchain_wait_for_present(&chain.base, 42, 5000000) == VK_TIMEOUT);
+        assert(now_ns == 1005000000 && vblank_waits == 0);
+    } else if (!strcmp(argv[1], "present-wait-delayed-display")) {
+        assert(videoout_swapchain_queue_present(&chain.base, 0, 42, NULL) == VK_SUCCESS);
+        videoout_flip_thread(NULL); show_at = now_ns + 2000000;
+        assert(videoout_swapchain_wait_for_present(&chain.base, 42, 5000000) == VK_SUCCESS);
+        assert(now_ns == show_at);
+    } else if (!strcmp(argv[1], "present-wait-error")) {
+        chain.status = VK_ERROR_SURFACE_LOST_KHR;
+        assert(videoout_swapchain_wait_for_present(&chain.base, 1, 0) == VK_ERROR_SURFACE_LOST_KHR);
+    } else if (!strcmp(argv[1], "present-wait-retired")) {
+        assert(videoout_swapchain_queue_present(&chain.base, 0, 42, NULL) == VK_SUCCESS);
+        videoout_flip_thread(NULL);
+        /* Valid call on a live chain; recreation races the GPU-side wait. */
+        retire_during_semaphore = true;
+        show_at = now_ns + 2000000;
+        assert(videoout_swapchain_wait_for_present(&chain.base, 42, 5000000) == VK_SUCCESS);
+        assert(now_ns == show_at && chain.completed_present_id == 42);
+        /* A result observed after retirement remains complete. */
+        assert(videoout_swapchain_wait_for_present(&chain.base, 42, 0) == VK_SUCCESS);
+    } else if (!strcmp(argv[1], "present-wait-semaphore-error")) {
+        semaphore_result = VK_ERROR_DEVICE_LOST;
+        assert(videoout_swapchain_wait_for_present(&chain.base, 1, 5000000) == VK_ERROR_DEVICE_LOST);
+        assert(mono_waits == 0 && vblank_waits == 0);
+    } else if (!strcmp(argv[1], "present-history-reuse")) {
+        assert(videoout_swapchain_queue_present(&chain.base, 0, 42, NULL) == VK_SUCCESS);
+        assert(videoout_swapchain_queue_present(&chain.base, 1, 43, NULL) == VK_SUCCESS);
+        videoout_flip_thread(NULL); shown = 2;
+        videoout_output.buffer[2].held = true;
+        uint32_t index = UINT32_MAX;
+        VkAcquireNextImageInfoKHR info = {.timeout = 0};
+        assert(videoout_swapchain_acquire_next_image(&chain.base, &info, &index) == VK_SUCCESS);
+        assert(index == 0);
+        assert(videoout_swapchain_queue_present(&chain.base, index, 44, NULL) == VK_SUCCESS);
+        videoout_flip_thread(NULL);
+        assert(videoout_swapchain_wait_for_present(&chain.base, 42, 0) == VK_SUCCESS);
+        assert(videoout_swapchain_wait_for_present(&chain.base, 44, 0) == VK_TIMEOUT);
+    } else if (!strcmp(argv[1], "present-chain-isolation")) {
+        struct wsi_videoout_swapchain other = chain; other.first = 5;
+        videoout_output.set_count = 2;
+        assert(videoout_swapchain_queue_present(&chain.base, 0, 42, NULL) == VK_SUCCESS);
+        assert(videoout_swapchain_queue_present(&other.base, 0, 7, NULL) == VK_SUCCESS);
+        videoout_flip_thread(NULL); shown = 1;
+        assert(videoout_swapchain_wait_for_present(&chain.base, 42, 0) == VK_SUCCESS);
+        assert(videoout_swapchain_wait_for_present(&other.base, 7, 0) == VK_TIMEOUT);
+    } else if (!strcmp(argv[1], "finite-vblank-timeout")) {
+        videoout_output.flip_argument = 3;
+        for (unsigned i = 0; i < 3; i++) videoout_output.buffer[i].argument = i + 1;
+        uint32_t index = UINT32_MAX;
+        VkAcquireNextImageInfoKHR info = {.timeout = 100000};
+        assert(videoout_swapchain_acquire_next_image(&chain.base, &info, &index) == VK_TIMEOUT);
+        assert(now_ns == 1000100000 && vblank_waits == 0);
+    } else if (!strcmp(argv[1], "status-error")) {
+        videoout_output.flip_argument = 1; status_result = -1;
+        uint32_t index = UINT32_MAX;
+        VkAcquireNextImageInfoKHR info = {.timeout = 0};
+        assert(videoout_swapchain_acquire_next_image(&chain.base, &info, &index) == VK_ERROR_SURFACE_LOST_KHR);
+        assert(index == UINT32_MAX);
+    } else if (!strcmp(argv[1], "vblank-error")) {
+        videoout_output.flip_argument = 3; vblank_result = -1;
+        for (unsigned i = 0; i < 3; i++) videoout_output.buffer[i].argument = i + 1;
+        uint32_t index = UINT32_MAX;
+        VkAcquireNextImageInfoKHR info = {.timeout = UINT64_MAX};
+        assert(videoout_swapchain_acquire_next_image(&chain.base, &info, &index) == VK_ERROR_SURFACE_LOST_KHR);
+        assert(vblank_waits == 1 && index == UINT32_MAX);
+    } else if (!strcmp(argv[1], "all-buffer-sets")) {
+        struct wsi_videoout_swapchain chains[3];
+        videoout_output.set_count = 3;
+        for (unsigned i = 0; i < 3; i++) {
+            chains[i] = chain; chains[i].first = i * 5; chains[i].base.image_count = 5;
+            for (unsigned j = 0; j < 5; j++) enqueue(&chains[i], j);
+        }
+        assert(videoout_output.queue_count == 15);
+        videoout_flip_thread(NULL);
+        assert(flips == 15 && videoout_output.queue_count == 0);
+        for (unsigned i = 0; i < 3; i++) assert(chains[i].in_flight == 0);
     } else { assert(false); }
     puts(argv[1]);
 }
@@ -201,20 +313,31 @@ def main():
     parser.add_argument("--source", type=Path, default=ROOT / "src/vulkan/wsi/wsi_common_videoout.c")
     args = parser.parse_args()
     source = args.source.read_text()
+    helpers = "\n".join(function(source, name) for name in
+        ("videoout_update_present_id_locked", "videoout_wait_locked") if "\n" + name + "(" in source)
     functions = "\n".join(function(source, name) for name in (
         "videoout_shown_argument_locked", "videoout_flip_thread",
         "videoout_free_buffer_locked", "videoout_swapchain_acquire_next_image",
-        "videoout_swapchain_queue_present"))
+        "videoout_swapchain_queue_present", "videoout_swapchain_wait_for_present"))
+    capacity = re.search(r"struct wsi_videoout_present queue\[([^\]]+)\]", source)[1]
     failed = []
     with tempfile.TemporaryDirectory(prefix="belladonna-videoout-") as temp:
         c = Path(temp) / "test.c"
         exe = Path(temp) / "test"
-        c.write_text(PREAMBLE + functions + TESTS)
+        c.write_text(PREAMBLE.replace("QUEUE_CAPACITY", capacity) + helpers + functions + TESTS)
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra",
                         "-Wno-unused-parameter", "-Wno-unused-function",
                         "-fsanitize=address,undefined", "-g", str(c), "-o", str(exe)], check=True)
-        for case in ("fence-error", "flip-error", "propagate-error", "monotonic-timeout", "success", "retired"):
-            result = subprocess.run([str(exe), case], capture_output=True, text=True)
+        for case in ("fence-error", "flip-error", "propagate-error", "monotonic-timeout", "success", "retired",
+                     "present-wait-display", "present-wait-time-budget", "present-wait-delayed-display",
+                     "present-wait-error", "present-wait-retired", "present-wait-semaphore-error", "present-history-reuse",
+                     "present-chain-isolation", "finite-vblank-timeout", "status-error", "vblank-error", "all-buffer-sets"):
+            try:
+                result = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=3)
+            except subprocess.TimeoutExpired:
+                failed.append(case)
+                print(f"{case}: FAIL (did not return within 3 seconds)")
+                continue
             print(f"{case}: {'PASS' if result.returncode == 0 else 'FAIL'}")
             if result.returncode:
                 failed.append(case)

@@ -68,6 +68,9 @@ struct radv_ps5_queue {
    /* Sticky process-wide failure. Never turn failed work into completion or
     * recycle its command memory merely because the device was lost. */
    uint32_t lost;
+   /* Timestamp scratch remains owned by the GPU after a query times out.
+    * Protected by submit_lock; only a completed write permits its reuse. */
+   bool clock_pending;
 
    /* The tessellation factor ring AGC holds, and whether it holds RADV's
     * off-chip parameter (submit_lock). */

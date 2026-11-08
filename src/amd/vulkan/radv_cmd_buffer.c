@@ -1463,15 +1463,15 @@ radv_cmd_buffer_upload_alloc_aligned(struct radv_cmd_buffer *cmd_buffer, unsigne
    /* Align to the scalar cache line size if it results in this allocation
     * being placed in less of them.
     */
-   unsigned offset = cmd_buffer->upload.offset;
+   uint64_t offset = cmd_buffer->upload.offset;
    unsigned line_size = gpu_info->gfx_level >= GFX10 ? 64 : 32;
-   unsigned gap = align(offset, line_size) - offset;
+   unsigned gap = align64(offset, line_size) - offset;
    if ((size & (line_size - 1)) > gap)
-      offset = align(offset, line_size);
+      offset = align64(offset, line_size);
 
    if (alignment)
-      offset = align(offset, alignment);
-   if (offset + size > cmd_buffer->upload.size) {
+      offset = align64(offset, alignment);
+   if (offset + size > cmd_buffer->upload.size || offset + size > UINT32_MAX) {
       if (!radv_cmd_buffer_resize_upload_buf(cmd_buffer, size))
          return false;
       offset = 0;
@@ -14226,10 +14226,17 @@ static void radv_gs_compute_meta_pass(struct radv_cmd_buffer *cmd_buffer, enum r
 #define RADV_GS_COMPUTE_HEAP_HEADER 256u
 
 static uint64_t
-radv_gs_compute_upload(struct radv_cmd_buffer *cmd_buffer, unsigned size, const void *data, void **ptr)
+radv_gs_compute_upload(struct radv_cmd_buffer *cmd_buffer, uint64_t size, const void *data, void **ptr)
 {
    unsigned offset;
    void *map;
+
+   /* The upload allocator and its offsets are 32-bit. Check before both
+    * narrowing and rounding; a wrapped size would expose live GPU storage. */
+   if (size > UINT32_MAX - 3) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return 0;
+   }
 
    if (!radv_cmd_buffer_upload_alloc_aligned(cmd_buffer, align(MAX2(size, 4), 4), 256, &offset, &map))
       return 0;
@@ -14952,6 +14959,37 @@ radv_gs_compute_bound(struct radv_cmd_buffer *cmd_buffer)
    return pipeline ? pipeline->base.gs_compute : radv_gs_compute_objects(cmd_buffer);
 }
 
+/* libpoly's draw counts and buffer offsets are 32-bit. Validate the products
+ * before calling its sizing helpers or allocating a direct draw's storage. */
+static bool
+radv_gs_compute_direct_draw_fits(const struct radv_gs_compute_pipeline *gsc,
+                                enum mesa_prim mode, uint32_t vertices, uint32_t instances)
+{
+   /* u_decomposed_prims_for_vertices takes a signed vertex count. */
+   if (vertices > INT32_MAX)
+      return false;
+
+   const uint64_t prims = u_decomposed_prims_for_vertices(mode, vertices);
+   const uint64_t input_prims = prims * instances;
+   const uint64_t vertex_invocations = (uint64_t)vertices * instances;
+   const uint64_t vertex_stride = util_bitcount64(gsc->vs_outputs) * 16;
+   const uint64_t count_stride = (uint64_t)gsc->info.count_words * 4;
+   if (input_prims > UINT32_MAX ||
+       (vertex_stride && vertex_invocations > (UINT32_MAX - 3) / vertex_stride) ||
+       (count_stride && input_prims > (UINT32_MAX - 3) / count_stride))
+      return false;
+
+   if (gsc->info.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
+      /* Four bytes per generated index, with all instances in one draw. */
+      if (gsc->info.max_indices && input_prims > (UINT32_MAX - 3) / 4 / gsc->info.max_indices)
+         return false;
+   } else if (gsc->info.shape == POLY_GS_SHAPE_STATIC_PER_INSTANCE &&
+              gsc->info.max_indices && prims > UINT32_MAX / gsc->info.max_indices) {
+      return false;
+   }
+   return true;
+}
+
 /* A draw whose counts the CPU knows, for one view (radv_gs_compute_draw). */
 static void
 radv_gs_compute_draw_view(struct radv_cmd_buffer *cmd_buffer, const struct radv_gs_compute_pipeline *gsc,
@@ -14987,6 +15025,11 @@ radv_gs_compute_draw_view(struct radv_cmd_buffer *cmd_buffer, const struct radv_
    }
 
    const enum mesa_prim mode = radv_gs_compute_input_prim(d->vk.ia.primitive_topology);
+   if (!radv_gs_compute_direct_draw_fits(gsc, mode, info->count, info->instance_count)) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
    struct poly_vertex_params vp;
    struct poly_geometry_params gp;
    struct radv_gs_compute_draw block;
@@ -15010,11 +15053,11 @@ radv_gs_compute_draw_view(struct radv_cmd_buffer *cmd_buffer, const struct radv_
    poly_geometry_params_set_draw(&gp, mode, gsc->info.shape, gsc->info.max_indices, info->count,
                                  info->instance_count);
    if (gp.count_buffer_stride)
-      gp.count_buffer = radv_gs_compute_upload(cmd_buffer, MAX2(gp.input_primitives * gp.count_buffer_stride, 16),
+      gp.count_buffer = radv_gs_compute_upload(cmd_buffer, MAX2((uint64_t)gp.input_primitives * gp.count_buffer_stride, 16),
                                                NULL, NULL);
    uint64_t rast_index_va = 0;
    if (gsc->info.shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-      gp.output_index_buffer = radv_gs_compute_upload(cmd_buffer, gp.draw.index_count * 4, NULL, NULL);
+      gp.output_index_buffer = radv_gs_compute_upload(cmd_buffer, (uint64_t)gp.draw.index_count * 4, NULL, NULL);
       rast_index_va = gp.output_index_buffer;
    } else if (gsc->info.shape == POLY_GS_SHAPE_STATIC_INDEXED) {
       rast_index_va = radv_gs_compute_upload(cmd_buffer, gsc->info.max_indices, gsc->info.topology, NULL);
