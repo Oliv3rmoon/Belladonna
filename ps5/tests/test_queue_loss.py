@@ -50,6 +50,7 @@ PREAMBLE = r'''
 #define p_atomic_xchg(p,v) __atomic_exchange_n(p,v,__ATOMIC_SEQ_CST)
 #define p_atomic_cmpxchg(p,old,newval) __sync_val_compare_and_swap(p,old,newval)
 #define __builtin_ia32_pause() do { now_ns += 100000; } while(0)
+#define radv_cpu_relax() __builtin_ia32_pause()
 struct radv_ps5_queue {
    uint64_t submitted_seq, completed_seq;
    volatile uint32_t *marker;
