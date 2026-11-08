@@ -245,7 +245,7 @@ util_dynarray_append_dynarray(struct util_dynarray *buf,
 
 #define util_dynarray_foreach(buf, type, elem) \
    for (type *elem = (type *)(buf)->data; \
-        elem < (type *)((char *)(buf)->data + (buf)->size); elem++)
+        elem && elem < (type *)((char *)(buf)->data + (buf)->size); elem++)
 
 #define util_dynarray_foreach_reverse(buf, type, elem)          \
    if ((buf)->size > 0)                                         \

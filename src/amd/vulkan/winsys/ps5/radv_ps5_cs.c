@@ -415,6 +415,27 @@ radv_ps5_completion_words(uint32_t *words, uint64_t marker_address, uint32_t val
 #define RADV_PS5_CLOCK_WORDS_OFFSET 1024
 #define RADV_PS5_CLOCK_VALUE_OFFSET 2048
 
+/* A timeout does not cancel a packet already submitted to AGC. Preserve the
+ * shared packet/result until its bottom-of-pipe timestamp has actually landed.
+ * The caller holds submit_lock throughout this check and any reuse. */
+static bool
+radv_ps5_wait_gpu_clock(struct radv_ps5_queue *queue, volatile uint64_t *value, int64_t deadline)
+{
+   while (!radv_ps5_queue_is_lost(queue)) {
+      radv_ps5_cpu_flush((const void *)value, sizeof(*value));
+      if (radv_ps5_queue_is_lost(queue))
+         return false;
+      if (*value != UINT64_MAX) {
+         queue->clock_pending = false;
+         return true;
+      }
+      if (os_time_get_nano() >= deadline)
+         return false;
+      __builtin_ia32_pause();
+   }
+   return false;
+}
+
 uint64_t
 radv_ps5_read_gpu_clock(void)
 {
@@ -434,6 +455,17 @@ radv_ps5_read_gpu_clock(void)
       simple_mtx_unlock(&queue->submit_lock);
       return 0;
    }
+   const int64_t deadline = os_time_get_nano() + INT64_C(1000000000);
+   /* An old result predates this call's calibration interval. Drain it, but
+    * never return it as a newly sampled timestamp. */
+   if (queue->clock_pending && !radv_ps5_wait_gpu_clock(queue, value, deadline)) {
+      simple_mtx_unlock(&queue->submit_lock);
+      return 0;
+   }
+   if (radv_ps5_queue_is_lost(queue)) {
+      simple_mtx_unlock(&queue->submit_lock);
+      return 0;
+   }
    *value = UINT64_MAX;
    radv_ps5_cpu_flush((const void *)value, sizeof(*value));
    words[0] = PKT3(PKT3_RELEASE_MEM, 6, 0);
@@ -445,14 +477,13 @@ radv_ps5_read_gpu_clock(void)
    words[6] = 0;
    words[7] = 0;
    uint64_t clock = 0;
+   queue->clock_pending = true;
    if (radv_ps5_submit(words, 8, NULL, 0) == 0) {
-      const int64_t deadline = os_time_get_nano() + INT64_C(1000000000);
-      do {
-         radv_ps5_cpu_flush((const void *)value, sizeof(*value));
+      if (radv_ps5_wait_gpu_clock(queue, value, deadline))
          clock = *value;
-      } while (clock == UINT64_MAX && os_time_get_nano() < deadline);
-      if (clock == UINT64_MAX)
-         clock = 0;
+   } else {
+      /* Native failure does not prove that AGC never consumed the packet. */
+      radv_ps5_queue_set_lost(queue);
    }
    simple_mtx_unlock(&queue->submit_lock);
    return clock;

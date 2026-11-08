@@ -37,6 +37,8 @@ struct radv_ps5_granules {
    uint64_t base;
    uint64_t granule_bytes;
    uint32_t count;
+   /* Lowest free granule, or count when full; protected by lock. */
+   uint32_t first_free;
    uint64_t *used;
 };
 
@@ -47,6 +49,7 @@ radv_ps5_granules_init(struct radv_ps5_granules *g, uint64_t base, uint64_t byte
    g->base = base;
    g->granule_bytes = granule_bytes;
    g->count = (uint32_t)(bytes / granule_bytes);
+   g->first_free = 0;
    g->used = calloc(DIV_ROUND_UP(g->count, 64), sizeof(uint64_t));
    return g->used != NULL;
 }
@@ -61,6 +64,21 @@ radv_ps5_granules_mark(struct radv_ps5_granules *g, uint32_t first, uint32_t cou
       else
          g->used[i / 64] &= ~bit;
    }
+   if (!used) {
+      g->first_free = MIN2(g->first_free, first);
+   } else if (first <= g->first_free && g->first_free - first < count) {
+      /* Skip full words, including large occupied prefixes. The final word's
+       * unused tail is bounded by count below. */
+      while (g->first_free < g->count) {
+         const uint32_t word = g->first_free / 64;
+         const uint64_t available = ~g->used[word] & (UINT64_MAX << (g->first_free % 64));
+         if (available) {
+            g->first_free = MIN2(word * 64 + (uint32_t)__builtin_ctzll(available), g->count);
+            break;
+         }
+         g->first_free = MIN2((word + 1) * 64, g->count);
+      }
+   }
 }
 
 /* count free granules in a row, aligned to align_granules; UINT32_MAX if none. */
@@ -71,8 +89,11 @@ radv_ps5_granules_take(struct radv_ps5_granules *g, uint32_t count, uint32_t ali
       return UINT32_MAX;
    align_granules = MAX2(align_granules, 1);
    simple_mtx_lock(&g->lock);
-   uint32_t start = 0;
-   while (start + count <= g->count) {
+   /* Align the address, not just its offset. The replay window starts 256
+    * MiB below the end of the window and need not match larger alignments. */
+   const uint64_t offset = (align_granules - (g->base / g->granule_bytes) % align_granules) % align_granules;
+   uint64_t start = g->first_free <= offset ? offset : offset + align64(g->first_free - offset, align_granules);
+   while (start <= g->count - count) {
       uint32_t run = 0;
       while (run < count && !(g->used[(start + run) / 64] & (UINT64_C(1) << ((start + run) % 64))))
          run++;
@@ -81,7 +102,7 @@ radv_ps5_granules_take(struct radv_ps5_granules *g, uint32_t count, uint32_t ali
          simple_mtx_unlock(&g->lock);
          return start;
       }
-      start = align(start + run + 1, align_granules);
+      start = offset + align64(start + run + 1 - offset, align_granules);
    }
    simple_mtx_unlock(&g->lock);
    return UINT32_MAX;
@@ -105,15 +126,18 @@ radv_ps5_granules_take_top(struct radv_ps5_granules *g, uint32_t count, uint32_t
    if (count == 0 || count > g->count)
       return UINT32_MAX;
    align_granules = MAX2(align_granules, 1);
+   const uint32_t offset = (align_granules - (g->base / g->granule_bytes) % align_granules) % align_granules;
+   if (offset > g->count - count)
+      return UINT32_MAX;
    simple_mtx_lock(&g->lock);
-   for (uint32_t start = (g->count - count) / align_granules * align_granules;;
+   for (uint32_t start = offset + (g->count - count - offset) / align_granules * align_granules;;
         start -= align_granules) {
       if (radv_ps5_granules_free(g, start, count)) {
          radv_ps5_granules_mark(g, start, count, true);
          simple_mtx_unlock(&g->lock);
          return start;
       }
-      if (start < align_granules)
+      if (start - offset < align_granules)
          break;
    }
    simple_mtx_unlock(&g->lock);
@@ -195,6 +219,16 @@ radv_ps5_window_contains(uint64_t address, uint64_t bytes)
 {
    return address >= RADV_PS5_WINDOW_BASE && bytes <= RADV_PS5_WINDOW_BYTES &&
           address - RADV_PS5_WINDOW_BASE <= RADV_PS5_WINDOW_BYTES - bytes;
+}
+
+/* Bound before page rounding, next-power-of-two alignment and narrowing to
+ * granule indices. Invalid requests must not reach the kernel as wrapped sizes.
+ * The host model follows the same address-width contract. */
+static bool
+radv_ps5_memory_request_valid(uint64_t bytes, uint64_t alignment, bool window32)
+{
+   return bytes <= (window32 ? RADV_PS5_WINDOW_BYTES : RADV_PS5_GPU_ADDRESS_LIMIT) &&
+          alignment <= RADV_PS5_GPU_ADDRESS_LIMIT;
 }
 
 #if defined(__PROSPERO__)
@@ -290,6 +324,8 @@ bool
 radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
 {
    *out = (struct radv_ps5_memory){.physical = -1};
+   if (!radv_ps5_memory_request_valid(bytes, alignment, window32))
+      return false;
    bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
    alignment = MAX2(alignment, PS5_KERNEL_DIRECT_ALIGNMENT);
    if (bytes >= RADV_PS5_LARGE_BYTES)
@@ -366,7 +402,7 @@ radv_ps5_memory_alloc_window_replay(uint64_t bytes, uint64_t alignment, uint64_t
    const uint32_t granules = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_LARGE_BYTES);
    uint32_t granule;
    if (replay_va) {
-      if (replay_va < RADV_PS5_WINDOW_REPLAY_BASE || (replay_va - RADV_PS5_WINDOW_BASE) % alignment ||
+      if (replay_va < RADV_PS5_WINDOW_REPLAY_BASE || replay_va % alignment ||
           !radv_ps5_window_contains(replay_va, (uint64_t)granules * RADV_PS5_LARGE_BYTES))
          return false;
       granule = (uint32_t)((replay_va - RADV_PS5_WINDOW_REPLAY_BASE) / RADV_PS5_LARGE_BYTES);
@@ -433,6 +469,8 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
                                  struct radv_ps5_memory *out)
 {
    *out = (struct radv_ps5_memory){.physical = -1};
+   if (!radv_ps5_memory_request_valid(bytes, alignment, window32))
+      return false;
    bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
    if (window32)
       return radv_ps5_memory_alloc_window_replay(bytes, alignment, replay_va, out);
@@ -442,7 +480,7 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
 
    uint32_t granule;
    if (replay_va) {
-      if (replay_va < RADV_PS5_REGION_BASE || (replay_va - RADV_PS5_REGION_BASE) % alignment ||
+      if (replay_va < RADV_PS5_REGION_BASE || replay_va % alignment ||
           (replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES > UINT32_MAX)
          return false;
       granule = (uint32_t)((replay_va - RADV_PS5_REGION_BASE) / RADV_PS5_LARGE_BYTES);
@@ -530,8 +568,12 @@ radv_ps5_map_fixed(uint8_t *at, uint64_t bytes, int64_t physical)
 bool
 radv_ps5_vrange_unbind(void *at, uint64_t bytes)
 {
+   const uint64_t va = (uint64_t)(uintptr_t)at;
+   if (!va || !bytes || va >= RADV_PS5_GPU_ADDRESS_LIMIT || bytes > RADV_PS5_GPU_ADDRESS_LIMIT - va ||
+       va % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
+      return false;
    const int64_t zero = radv_ps5_zero_block();
-   if (zero < 0 || (uintptr_t)at % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
+   if (zero < 0)
       return false;
    for (uint64_t done = 0; done < bytes;) {
       const uint64_t piece = MIN2(bytes - done, RADV_PS5_LARGE_BYTES);
@@ -545,8 +587,12 @@ radv_ps5_vrange_unbind(void *at, uint64_t bytes)
 bool
 radv_ps5_vrange_bind(void *at, uint64_t bytes, const struct radv_ps5_memory *memory, uint64_t offset)
 {
-   if (memory->physical < 0 || offset > memory->bytes || bytes > memory->bytes - offset ||
-       (uintptr_t)at % RADV_PS5_PAGE_BYTES || offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
+   const uint64_t va = (uint64_t)(uintptr_t)at;
+   if (!va || !bytes || va >= RADV_PS5_GPU_ADDRESS_LIMIT || bytes > RADV_PS5_GPU_ADDRESS_LIMIT - va ||
+       memory->physical < 0 || offset > memory->bytes || bytes > memory->bytes - offset ||
+       offset > INT64_MAX - (uint64_t)memory->physical ||
+       bytes > INT64_MAX - (uint64_t)memory->physical - offset ||
+       va % RADV_PS5_PAGE_BYTES || offset % RADV_PS5_PAGE_BYTES || bytes % RADV_PS5_PAGE_BYTES)
       return false;
    return radv_ps5_map_fixed(at, bytes, memory->physical + (int64_t)offset);
 }
@@ -577,6 +623,8 @@ radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t
                         struct radv_ps5_memory *out)
 {
    *out = (struct radv_ps5_memory){.physical = -1};
+   if (!radv_ps5_memory_request_valid(bytes, RADV_PS5_LARGE_BYTES, window32))
+      return false;
    if (window32)
       return radv_ps5_vrange_reserve_window(bytes, replay_va, out);
    const uint32_t granules = (uint32_t)DIV_ROUND_UP(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
@@ -764,7 +812,12 @@ radv_ps5_set_hs_offchip_param(uint32_t granularity, uint32_t buffering)
 bool
 radv_ps5_memory_map_at(const struct radv_ps5_memory *memory, void *address)
 {
-   if (memory->physical < 0)
+   const uintptr_t va = (uintptr_t)address;
+   const uintptr_t primary = (uintptr_t)memory->cpu;
+   if (memory->physical < 0 || !va || !memory->bytes || va % RADV_PS5_PAGE_BYTES ||
+       memory->bytes % RADV_PS5_PAGE_BYTES || memory->bytes > UINTPTR_MAX - va ||
+       /* MAP_FIXED must never replace any part of the primary GPU mapping. */
+       (va >= primary ? va - primary < memory->bytes : primary - va < memory->bytes))
       return false;
    void *at = address;
    const int32_t result = sceKernelMapDirectMemory(&at, memory->bytes, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
@@ -879,6 +932,8 @@ bool
 radv_ps5_memory_alloc(uint64_t bytes, uint64_t alignment, bool window32, struct radv_ps5_memory *out)
 {
    *out = (struct radv_ps5_memory){.physical = -1};
+   if (!radv_ps5_memory_request_valid(bytes, alignment, window32))
+      return false;
    bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
    if (window32) {
       const uint32_t count = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_WINDOW_GRANULE);
@@ -918,7 +973,12 @@ radv_ps5_memory_alloc_replayable(uint64_t bytes, uint64_t alignment, bool window
    if (!replay_va)
       return radv_ps5_memory_alloc(bytes, alignment, window32, out);
    *out = (struct radv_ps5_memory){.physical = -1};
+   if (!radv_ps5_memory_request_valid(bytes, alignment, window32))
+      return false;
    bytes = align64(MAX2(bytes, 1), RADV_PS5_PAGE_BYTES);
+   alignment = util_next_power_of_two64(MAX2(alignment, RADV_PS5_PAGE_BYTES));
+   if (replay_va % alignment)
+      return false;
    if (window32) {
       const uint32_t count = (uint32_t)DIV_ROUND_UP(bytes, RADV_PS5_WINDOW_GRANULE);
       if (!radv_ps5_window_contains(replay_va, bytes) || (replay_va - RADV_PS5_WINDOW_BASE) % RADV_PS5_WINDOW_GRANULE)
@@ -971,6 +1031,9 @@ bool
 radv_ps5_vrange_reserve(uint64_t bytes, bool window32, bool replayable, uint64_t replay_va,
                         struct radv_ps5_memory *out)
 {
+   *out = (struct radv_ps5_memory){.physical = -1};
+   if (!radv_ps5_memory_request_valid(bytes, RADV_PS5_LARGE_BYTES, window32))
+      return false;
    const uint64_t span = align64(MAX2(bytes, 1), RADV_PS5_LARGE_BYTES);
    return replayable ? radv_ps5_memory_alloc_replayable(span, RADV_PS5_LARGE_BYTES, window32, replay_va, out)
                      : radv_ps5_memory_alloc(span, RADV_PS5_LARGE_BYTES, window32, out);
