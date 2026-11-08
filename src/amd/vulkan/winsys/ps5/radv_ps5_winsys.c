@@ -53,7 +53,7 @@ radv_ps5_queue_create(void)
    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
    simple_mtx_init(&queue->submit_lock, mtx_plain);
    mtx_init(&queue->sync_lock, mtx_plain);
-   cnd_init(&queue->sync_cond);
+   u_cnd_monotonic_init(&queue->sync_cond);
    radv_ps5_queue_instance = queue;
 }
 
@@ -67,12 +67,16 @@ radv_ps5_queue_get(void)
 uint64_t
 radv_ps5_queue_poll(struct radv_ps5_queue *queue)
 {
-   const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
    /* The marker holds the low 32 bits of the newest sequence the GPU has run.
     * Its CPU cache line may hold an older value, so it is evicted before the
     * read, as ps5vk's marker poll does. */
    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
    const uint32_t marker = *queue->marker;
+   /* Sample the published upper bound after the marker. A concurrent submit
+    * publishes its sequence before the GPU can write it; sampling in the
+    * opposite order can pair a newer marker with an older upper bound and
+    * underflow completed, falsely retiring every in-flight submission. */
+   const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
    /* The GPU never lags the CPU by 2^32 submissions, so the newest sequence
     * with these low bits that is not past the submitted one is the one. */
    const uint64_t completed = submitted - (uint32_t)((uint32_t)submitted - marker);

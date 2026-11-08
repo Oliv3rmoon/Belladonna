@@ -661,6 +661,7 @@ static uint64_t radv_ps5_submit_ns[3];
 static mtx_t radv_ps5_kick_lock;
 static cnd_t radv_ps5_kick_wanted;
 static bool radv_ps5_kick_pending;
+static bool radv_ps5_kick_ready;
 static once_flag radv_ps5_kick_once = ONCE_FLAG_INIT;
 
 static int
@@ -686,11 +687,21 @@ radv_ps5_kick_body(void *unused)
 static void
 radv_ps5_kick_start(void)
 {
-   mtx_init(&radv_ps5_kick_lock, mtx_plain);
-   cnd_init(&radv_ps5_kick_wanted);
+   if (mtx_init(&radv_ps5_kick_lock, mtx_plain) != thrd_success)
+      return;
+   if (cnd_init(&radv_ps5_kick_wanted) != thrd_success) {
+      mtx_destroy(&radv_ps5_kick_lock);
+      return;
+   }
    thrd_t thread;
-   if (thrd_create(&thread, radv_ps5_kick_body, NULL) == thrd_success)
-      thrd_detach(thread);
+   if (thrd_create(&thread, radv_ps5_kick_body, NULL) != thrd_success) {
+      cnd_destroy(&radv_ps5_kick_wanted);
+      mtx_destroy(&radv_ps5_kick_lock);
+      return;
+   }
+   /* A detach failure does not stop the worker; keep using it. */
+   thrd_detach(thread);
+   radv_ps5_kick_ready = true;
 }
 
 int
@@ -712,6 +723,18 @@ radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *marker, uint
    if (result != 0)
       return result;
    call_once(&radv_ps5_kick_once, radv_ps5_kick_start);
+   /* Thread creation can fail under memory pressure. The suspend point is
+    * required even then: do it on the submitting thread instead of leaving
+    * accepted work waiting for a worker that does not exist. call_once also
+    * publishes kick_ready and keeps subsequent submissions on this fallback. */
+   if (!radv_ps5_kick_ready) {
+      const uint64_t kick_started = os_time_get_nano();
+      result = sceAgcSuspendPoint();
+      p_atomic_add(&radv_ps5_submit_ns[2], os_time_get_nano() - kick_started);
+      if (result != 0)
+         fprintf(stderr, "radv/ps5: synchronous sceAgcSuspendPoint failed: 0x%08x\n", (unsigned)result);
+      return result;
+   }
    mtx_lock(&radv_ps5_kick_lock);
    radv_ps5_kick_pending = true;
    cnd_signal(&radv_ps5_kick_wanted);

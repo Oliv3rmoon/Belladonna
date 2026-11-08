@@ -47,6 +47,7 @@
 #include <string.h>
 
 #include "c11/threads.h"
+#include "util/cnd_monotonic.h"
 #include "util/macros.h"
 #include "util/os_time.h"
 #include "util/u_math.h"
@@ -255,7 +256,7 @@ struct wsi_videoout_present {
 /* VideoOut, its framebuffers and what each holds, under lock. */
 struct wsi_videoout_output {
    mtx_t lock;
-   cnd_t changed;
+   struct u_cnd_monotonic changed;
    unsigned owners;
    bool closing, stop;
    bool opened;
@@ -304,7 +305,7 @@ static void
 videoout_output_init_once(void)
 {
    mtx_init(&videoout_output.lock, mtx_plain);
-   cnd_init(&videoout_output.changed);
+   u_cnd_monotonic_init(&videoout_output.changed);
 }
 
 struct wsi_videoout_swapchain {
@@ -313,6 +314,8 @@ struct wsi_videoout_swapchain {
    const struct wsi_videoout_set *set;
    uint32_t first;
    bool retired;
+   /* First asynchronous presentation failure, under the output lock. */
+   VkResult status;
    /* Presents queued and not yet flipped. */
    uint32_t in_flight;
    struct wsi_image images[];
@@ -530,7 +533,7 @@ videoout_flip_thread(void *data)
    mtx_lock(&out->lock);
    for (;;) {
       while (out->queue_count == 0 && !out->stop)
-         cnd_wait(&out->changed, &out->lock);
+         u_cnd_monotonic_wait(&out->changed, &out->lock);
       if (out->queue_count == 0 && out->stop) {
          mtx_unlock(&out->lock);
          return 0;
@@ -540,24 +543,33 @@ videoout_flip_thread(void *data)
 
       struct wsi_videoout_swapchain *chain = present.chain;
       const struct wsi_device *wsi = chain->base.wsi;
-      wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
+      const VkResult waited =
+         wsi->WaitForFences(chain->base.device, 1, &present.fence, VK_TRUE, UINT64_MAX);
 
       mtx_lock(&out->lock);
-      const int64_t argument = out->flip_argument + 1;
-      const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer, PS5_VIDEO_OUT_FLIP_VSYNC,
-                                               argument);
-      if (result == 0) {
-         out->flip_argument = argument;
-         out->buffer[present.buffer].argument = argument;
-      } else {
-         fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
-                 (unsigned)result);
+      /* A failed GPU wait does not make this image safe to scan out. Keep
+       * draining queued references so swapchain destruction can finish, but
+       * stop flipping this chain and return its first error to the caller. */
+      if (chain->status == VK_SUCCESS && waited != VK_SUCCESS)
+         chain->status = waited;
+      if (chain->status == VK_SUCCESS) {
+         const int64_t argument = out->flip_argument + 1;
+         const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer, PS5_VIDEO_OUT_FLIP_VSYNC,
+                                                  argument);
+         if (result == 0) {
+            out->flip_argument = argument;
+            out->buffer[present.buffer].argument = argument;
+         } else {
+            chain->status = VK_ERROR_SURFACE_LOST_KHR;
+            fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
+                    (unsigned)result);
+         }
       }
       out->buffer[present.buffer].pending = false;
       out->queue_head = (out->queue_head + 1) % ARRAY_SIZE(out->queue);
       out->queue_count--;
       chain->in_flight--;
-      cnd_broadcast(&out->changed);
+      u_cnd_monotonic_broadcast(&out->changed);
    }
    return 0;
 }
@@ -1013,6 +1025,11 @@ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkA
 
    mtx_lock(&out->lock);
    for (;;) {
+      if (chain->status != VK_SUCCESS) {
+         const VkResult status = chain->status;
+         mtx_unlock(&out->lock);
+         return status;
+      }
       if (chain->retired) {
          mtx_unlock(&out->lock);
          return VK_ERROR_OUT_OF_DATE_KHR;
@@ -1045,7 +1062,7 @@ videoout_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain, const VkA
          const uint64_t wake = MIN2(deadline, os_time_get_nano() + UINT64_C(20000000));
          until.tv_sec = wake / 1000000000;
          until.tv_nsec = wake % 1000000000;
-         cnd_timedwait(&out->changed, &out->lock, &until);
+         u_cnd_monotonic_timedwait(&out->changed, &out->lock, &until);
       }
    }
 }
@@ -1058,7 +1075,7 @@ videoout_swapchain_release_images(struct wsi_swapchain *wsi_chain, uint32_t coun
    mtx_lock(&out->lock);
    for (uint32_t i = 0; i < count; i++)
       out->buffer[chain->first + indices[i]].held = false;
-   cnd_broadcast(&out->changed);
+   u_cnd_monotonic_broadcast(&out->changed);
    mtx_unlock(&out->lock);
    return VK_SUCCESS;
 }
@@ -1073,8 +1090,14 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
    const uint32_t buffer = chain->first + image_index;
    mtx_lock(&out->lock);
    out->buffer[buffer].held = false;
+   if (chain->status != VK_SUCCESS) {
+      const VkResult status = chain->status;
+      u_cnd_monotonic_broadcast(&out->changed);
+      mtx_unlock(&out->lock);
+      return status;
+   }
    if (chain->retired) {
-      cnd_broadcast(&out->changed);
+      u_cnd_monotonic_broadcast(&out->changed);
       mtx_unlock(&out->lock);
       return VK_ERROR_OUT_OF_DATE_KHR;
    }
@@ -1094,7 +1117,7 @@ videoout_swapchain_queue_present(struct wsi_swapchain *wsi_chain, uint32_t image
    out->queue_count++;
    out->buffer[buffer].pending = true;
    chain->in_flight++;
-   cnd_broadcast(&out->changed);
+   u_cnd_monotonic_broadcast(&out->changed);
    mtx_unlock(&out->lock);
    return VK_SUCCESS;
 }
@@ -1114,13 +1137,13 @@ videoout_swapchain_destroy(struct wsi_swapchain *wsi_chain, const VkAllocationCa
    /* Its flips use its fences: they go first. */
    mtx_lock(&out->lock);
    while (chain->in_flight)
-      cnd_wait(&out->changed, &out->lock);
+      u_cnd_monotonic_wait(&out->changed, &out->lock);
    for (uint32_t i = 0; i < chain->base.image_count; i++)
       if (chain->images[i].acquired)
          out->buffer[chain->first + i].held = false;
    if (out->current == chain)
       out->current = NULL;
-   cnd_broadcast(&out->changed);
+   u_cnd_monotonic_broadcast(&out->changed);
    mtx_unlock(&out->lock);
 
    for (uint32_t i = 0; i < chain->base.image_count; i++) {
@@ -1222,7 +1245,7 @@ videoout_ref(void)
    struct wsi_videoout_output *out = &videoout_output;
    mtx_lock(&out->lock);
    while (out->closing)
-      cnd_wait(&out->changed, &out->lock);
+      u_cnd_monotonic_wait(&out->changed, &out->lock);
    out->owners++;
    mtx_unlock(&out->lock);
 }
@@ -1242,7 +1265,7 @@ videoout_unref(void)
    assert(out->queue_count == 0 && out->current == NULL);
    out->closing = true;
    out->stop = true;
-   cnd_broadcast(&out->changed);
+   u_cnd_monotonic_broadcast(&out->changed);
    const bool join = out->thread_started;
    mtx_unlock(&out->lock);
    if (join)
@@ -1289,7 +1312,7 @@ videoout_unref(void)
       fprintf(stderr, "wsi/videoout: close failed: 0x%08x; retaining scanout memory\n", (unsigned)closed);
    }
    out->closing = false;
-   cnd_broadcast(&out->changed);
+   u_cnd_monotonic_broadcast(&out->changed);
    mtx_unlock(&out->lock);
 }
 
