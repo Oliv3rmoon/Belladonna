@@ -10,7 +10,22 @@
   <a href="docs/license.rst"><img src="https://img.shields.io/badge/license-MIT-0d0d0f?style=for-the-badge&labelColor=0d0d0f&color=e5484d" alt="MIT license"></a>
 </p>
 
-Belladonna, named after *Atropa belladonna*, the deadly nightshade, is the graphics driver behind **[Nightshade](https://github.com/Oliv3rmoon/Nightshade)** on the PS5: an open-source AMD Vulkan driver, forked, with a PS5 port underneath it that connects it to the console's GPU and its VideoOut display output. This branch, `nightshade`, is the default, and it adds what Nightshade needs on top, one commit each. Belladonna has no releases of its own: Nightshade builds it.
+Belladonna, named after *Atropa belladonna*, the deadly nightshade, is the graphics driver behind **[Nightshade](https://github.com/Oliv3rmoon/Nightshade)** on the PS5: an open-source AMD Vulkan driver, forked, with a PS5 port underneath it that connects it to the console's GPU and its VideoOut display output. This branch, `nightshade`, is the default, and it adds what Nightshade needs on top, one commit each. Nightshade links Belladonna into the app; the driver is not a standalone console application.
+
+> [!IMPORTANT]
+> **The next chapter is insider only.** New Belladonna releases will no longer be published here, including after a waiting period. Existing public releases and source stay available. Follow [nightly on Discord](https://discord.gg/pSqgRU3YP9) and [nightly insider](https://nightly-insider.nightly-ps5.workers.dev) for upcoming builds.
+
+## nightly insider
+
+**New releases are now nightly insider only.** There will be no new public releases and no delayed public drop. This repository keeps the previously published source and downloads available as an archive. Eligible insiders receive new builds through [nightly insider](https://nightly-insider.nightly-ps5.workers.dev), with the matching source, build instructions and license notices. Existing licenses and recipients' source rights remain unchanged.
+
+Join [nightly on Discord](https://discord.gg/pSqgRU3YP9), complete verification and the tester requirements, then sign in at [nightly insider](https://nightly-insider.nightly-ps5.workers.dev). Access depends on current eligibility and the release's testing window.
+
+### The next driver
+
+**Belladonna 1.0** focuses on what happens when a game pushes the renderer hard: clearer submission and device-loss diagnostics, corrected completion accounting, safer command-stream allocation and shader memory-failure recovery. The source-inclusive developer bundle has passed targeted regression, allocation-recovery and reproducible build checks.
+
+The upcoming three-day Nightshade insider test is being prepared with this driver linked into the app. Belladonna developer bundles will also be delivered privately. Encrypted package storage and authenticated downloads are being added to the delivery service. Console GPU validation is still pending; no FPS gain or game-specific fix is claimed before testing.
 
 ## Why Belladonna
 
