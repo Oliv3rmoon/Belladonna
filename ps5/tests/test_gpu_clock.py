@@ -43,6 +43,7 @@ PRELUDE = r'''
 #define EOP_DATA_SEL(x) ((x) << 29)
 #define EOP_DATA_SEL_TIMESTAMP 3u
 #define __builtin_ia32_pause() ((void)0)
+#define radv_cpu_relax() __builtin_ia32_pause()
 struct radv_ps5_queue {
    struct { void *cpu; } marker_memory;
    int submit_lock;

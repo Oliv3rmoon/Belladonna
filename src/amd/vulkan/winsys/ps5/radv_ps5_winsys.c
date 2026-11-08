@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "radv_cpu_relax.h"
 #include "radv_ps5_winsys.h"
 
 #include <assert.h>
@@ -936,7 +937,7 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
       if (!radv_ps5_queue_check_progress(queue, seq, completed, now, &last, &progress_at))
          return false;
       if (now < spin_until)
-         __builtin_ia32_pause();
+         radv_cpu_relax();
       else
          radv_ps5_sleep_us(1000);
    }

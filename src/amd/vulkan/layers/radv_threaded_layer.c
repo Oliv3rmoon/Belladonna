@@ -21,6 +21,7 @@
  * waits for the batches handed to the worker before it, and resets, begins
  * and frees drop what is still queued instead of recording it. */
 
+#include "radv_cpu_relax.h"
 #include "radv_threaded_layer.h"
 
 #include "radv_cmd_buffer.h"
@@ -101,7 +102,7 @@ radv_threaded_worker(void *opaque)
          mtx_unlock(&rec->lock);
          const uint64_t until = radv_threaded_now_ns() + RADV_THREADED_SPIN_NS;
          while (!p_atomic_read(&rec->queued) && radv_threaded_now_ns() < until)
-            __builtin_ia32_pause();
+            radv_cpu_relax();
          mtx_lock(&rec->lock);
 
          if (list_is_empty(&rec->batches) && !rec->stop) {

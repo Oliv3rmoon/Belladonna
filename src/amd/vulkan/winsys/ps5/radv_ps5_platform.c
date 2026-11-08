@@ -199,6 +199,7 @@ radv_ps5_sleep_us(unsigned microseconds)
 void
 radv_ps5_cpu_flush(const void *address, size_t bytes)
 {
+#if defined(__PROSPERO__)
    if (bytes == 0)
       return;
    const uintptr_t line = 64;
@@ -212,6 +213,13 @@ radv_ps5_cpu_flush(const void *address, size_t bytes)
    for (; at < end; at += line)
       __asm__ volatile("clflushopt %0" : "+m"(*(volatile char *)at));
    __builtin_ia32_mfence();
+#else
+   /* The CPU-only host model has no GPU cache domain. Preserve CPU ordering
+    * without requiring x86 instructions or optional host CLFLUSHOPT support. */
+   (void)address;
+   (void)bytes;
+   __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 
 static bool

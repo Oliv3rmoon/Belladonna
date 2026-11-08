@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "radv_cpu_relax.h"
 #include "radv_ps5_winsys.h"
 
 #include <inttypes.h>
@@ -448,7 +449,7 @@ radv_ps5_wait_gpu_clock(struct radv_ps5_queue *queue, volatile uint64_t *value, 
       }
       if (os_time_get_nano() >= deadline)
          return false;
-      __builtin_ia32_pause();
+      radv_cpu_relax();
    }
    return false;
 }
