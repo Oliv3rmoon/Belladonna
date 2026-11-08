@@ -207,8 +207,15 @@ radv_compute_pipeline_compile(const VkComputePipelineCreateInfo *pCreateInfo, st
    struct radv_shader_debug_info cs_dbg = {0};
    struct radv_shader_binary *cs_binary =
       radv_compile_cs(compiler_info, &cs_stage, pipeline->base.is_internal, &cs_dbg);
-   pipeline->base.shaders[MESA_SHADER_COMPUTE] =
-      radv_shader_create(device, cache, cs_binary, skip_shaders_cache, &cs_dbg);
+   if (cs_binary)
+      pipeline->base.shaders[MESA_SHADER_COMPUTE] =
+         radv_shader_create(device, cache, cs_binary, skip_shaders_cache, &cs_dbg);
+   if (!pipeline->base.shaders[MESA_SHADER_COMPUTE]) {
+      free(cs_binary);
+      radv_pipeline_stage_finish(&cs_stage);
+      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      goto done;
+   }
 
    cs_stage.feedback.duration += os_time_get_nano() - stage_start;
 

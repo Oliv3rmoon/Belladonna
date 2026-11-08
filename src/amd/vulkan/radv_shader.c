@@ -2714,10 +2714,9 @@ radv_shader_binary_upload(struct radv_device *device, const struct radv_shader_b
                           struct radv_shader *shader, void *dest_ptr)
 {
    shader->code = calloc(shader->code_size, 1);
-   if (!shader->code) {
-      radv_shader_unref(device, shader);
+   /* The caller owns shader and unwinds all partially initialized resources. */
+   if (!shader->code)
       return false;
-   }
 
    if (binary->type == RADV_BINARY_TYPE_RTLD) {
 #if !defined(USE_LIBELF)
@@ -2727,7 +2726,6 @@ radv_shader_binary_upload(struct radv_device *device, const struct radv_shader_b
       struct ac_rtld_binary rtld_binary = {0};
 
       if (!radv_open_rtld_binary(pdev->info.gfx_level, binary, &rtld_binary)) {
-         free(shader);
          return false;
       }
 
@@ -2738,7 +2736,6 @@ radv_shader_binary_upload(struct radv_device *device, const struct radv_shader_b
       };
 
       if (!ac_rtld_upload(&info)) {
-         radv_shader_unref(device, shader);
          ac_rtld_close(&rtld_binary);
          return false;
       }
@@ -3038,6 +3035,18 @@ radv_parse_binary_debug_info(const struct radv_compiler_info *compiler_info, con
    return VK_SUCCESS;
 }
 
+void
+radv_shader_debug_info_finish(struct radv_shader_debug_info *dbg)
+{
+   free(dbg->spirv);
+   free(dbg->nir_string);
+   free(dbg->disasm_string);
+   free(dbg->ir_string);
+   free(dbg->args_string);
+   free(dbg->statistics);
+   free(dbg->debug_info);
+}
+
 VkResult
 radv_shader_create_uncached(struct radv_device *device, const struct radv_shader_binary *binary, bool replayable,
                             struct radv_serialized_shader_arena_block *replay_block, struct radv_shader_debug_info *dbg,
@@ -3046,6 +3055,8 @@ radv_shader_create_uncached(struct radv_device *device, const struct radv_shader
    VkResult result = VK_SUCCESS;
    struct radv_shader *shader = calloc(1, sizeof(struct radv_shader));
    if (!shader) {
+      if (dbg)
+         radv_shader_debug_info_finish(dbg);
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto out;
    }
@@ -3064,6 +3075,7 @@ radv_shader_create_uncached(struct radv_device *device, const struct radv_shader
 
    if (binary->type == RADV_BINARY_TYPE_RTLD) {
 #if !defined(USE_LIBELF)
+      result = VK_ERROR_UNKNOWN;
       goto out;
 #else
       const struct radv_physical_device *pdev = radv_device_physical(device);
@@ -3113,7 +3125,8 @@ radv_shader_create_uncached(struct radv_device *device, const struct radv_shader
 
 out:
    if (result != VK_SUCCESS) {
-      free(shader);
+      if (shader)
+         radv_shader_unref(device, shader);
       *out_shader = NULL;
    }
 
@@ -3547,14 +3560,17 @@ radv_create_trap_handler_shader(struct radv_device *device)
 
    struct radv_shader *shader;
    radv_shader_create_uncached(device, binary, false, NULL, &debug, &shader);
-   radv_parse_binary_debug_info(&device->compiler_info, binary, &shader->dbg);
+   if (shader) {
+      radv_parse_binary_debug_info(&device->compiler_info, binary, &shader->dbg);
 
-   if (dump_shader) {
-      fprintf(stderr, "Trap handler");
-      fprintf(stderr, "\ndisasm:\n%s\n", shader->dbg.disasm_string);
+      if (dump_shader) {
+         fprintf(stderr, "Trap handler");
+         fprintf(stderr, "\ndisasm:\n%s\n", shader->dbg.disasm_string);
+      }
+
+      free(shader->dbg.disasm_string);
+      shader->dbg.disasm_string = NULL;
    }
-
-   free(shader->dbg.disasm_string);
    ralloc_free(b.shader);
    free(binary);
 

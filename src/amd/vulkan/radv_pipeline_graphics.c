@@ -2957,19 +2957,29 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
    return VK_SUCCESS;
 }
 
-void
+VkResult
 radv_graphics_shaders_create(struct radv_device *device, struct vk_pipeline_cache *cache, bool skip_shaders_cache,
                              struct radv_shader **shaders, struct radv_shader_binary **binaries,
                              struct radv_shader_debug_info *debug, struct radv_shader **gs_copy_shader,
                              struct radv_shader_binary *gs_copy_binary, struct radv_shader_debug_info *gs_copy_debug)
 {
+   VkResult result = VK_SUCCESS;
+   /* Consume every compiled shader's debug info even if an earlier upload
+    * failed. The caller owns successful shaders and unwinds them on error. */
    for (int i = 0; i < MESA_VULKAN_SHADER_STAGES; ++i) {
       struct radv_shader_binary *binary = binaries[i];
-      if (binary)
+      if (binary) {
          shaders[i] = radv_shader_create(device, cache, binary, skip_shaders_cache, &debug[i]);
+         if (!shaders[i])
+            result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
    }
-   if (gs_copy_binary)
+   if (gs_copy_binary) {
       *gs_copy_shader = radv_shader_create(device, cache, gs_copy_binary, skip_shaders_cache, gs_copy_debug);
+      if (!*gs_copy_shader)
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   return result;
 }
 
 static bool
@@ -3219,7 +3229,7 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
                                  &gs_compute);
    if (result != VK_SUCCESS)
       goto compile_done;
-   radv_graphics_shaders_create(device, cache, skip_shaders_cache, pipeline->base.shaders, binaries, debug,
+   result = radv_graphics_shaders_create(device, cache, skip_shaders_cache, pipeline->base.shaders, binaries, debug,
                                 &pipeline->base.gs_copy_shader, gs_copy_binary, &gs_copy_debug);
 
    if (gs_compute.used) {
@@ -3230,9 +3240,14 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
       if (!pipeline->base.gs_compute)
          result = VK_ERROR_OUT_OF_HOST_MEMORY;
       for (unsigned i = 0; i < RADV_GS_COMPUTE_SHADERS; i++) {
-         if (gs_compute.binaries[i] && pipeline->base.gs_compute)
+         if (gs_compute.binaries[i] && pipeline->base.gs_compute) {
             pipeline->base.gs_compute->shaders[i] =
                radv_shader_create(device, cache, gs_compute.binaries[i], true, &gs_compute.debug[i]);
+            if (!pipeline->base.gs_compute->shaders[i])
+               result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         } else if (gs_compute.binaries[i]) {
+            radv_shader_debug_info_finish(&gs_compute.debug[i]);
+         }
          free(gs_compute.binaries[i]);
       }
       if (pipeline->base.gs_compute) {
@@ -3249,7 +3264,7 @@ radv_graphics_pipeline_compile(struct radv_graphics_pipeline *pipeline, const Vk
       free(gs_compute.vs_nir);
    }
 
-   if (!skip_shaders_cache) {
+   if (result == VK_SUCCESS && !skip_shaders_cache) {
       radv_pipeline_cache_insert(device, cache, &pipeline->base);
    }
 

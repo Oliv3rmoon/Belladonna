@@ -493,6 +493,8 @@ struct radv_shader_debug_info {
    uint32_t debug_info_count;
 };
 
+void radv_shader_debug_info_finish(struct radv_shader_debug_info *dbg);
+
 struct radv_shader {
    struct vk_pipeline_cache_object base;
 
