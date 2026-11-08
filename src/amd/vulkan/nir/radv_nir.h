@@ -56,12 +56,14 @@ bool radv_nir_lower_fs_intrinsics(nir_shader *nir, const struct radv_shader_stag
 bool radv_nir_lower_fs_input_attachment(nir_shader *nir);
 
 bool radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
-                                   unsigned num_raster_vertices_per_prim);
+                                   unsigned num_raster_vertices_per_prim, bool ps5_vertex_order);
 
 /* Per-vertex fragment inputs in the primitive's vertex order on a GPU whose SPI rotates them (the PS5's). */
 bool radv_nir_lower_fs_vertex_order(nir_shader *fs, unsigned num_raster_vertices_per_prim);
 
-bool radv_nir_ps5_vertex_order_enabled(nir_shader *fs);
+bool radv_nir_fs_needs_vertex_tags(nir_shader *fs);
+
+int radv_nir_vertex_tags_overlap(const nir_shader *nir, nir_variable_mode mode);
 
 struct nir_builder;
 nir_def *radv_nir_ps5_vertex_order_slot(struct nir_builder *b, unsigned num_raster_vertices_per_prim);

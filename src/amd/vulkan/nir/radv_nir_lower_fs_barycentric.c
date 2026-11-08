@@ -268,10 +268,10 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
 
 bool
 radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
-                              unsigned num_raster_vertices_per_prim)
+                              unsigned num_raster_vertices_per_prim, bool ps5_vertex_order)
 {
    lower_fs_barycentric_state state = {
-      .ps5_vertex_order = radv_nir_ps5_vertex_order_enabled(shader),
+      .ps5_vertex_order = ps5_vertex_order,
       .dynamic_rasterization_samples = gfx_state->dynamic_rasterization_samples,
       .num_rasterization_samples = gfx_state->ms.rasterization_samples,
       .num_raster_vertices_per_prim = num_raster_vertices_per_prim,
