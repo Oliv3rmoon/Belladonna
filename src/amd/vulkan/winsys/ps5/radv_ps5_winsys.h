@@ -12,6 +12,7 @@
 
 #include "c11/threads.h"
 #include "util/simple_mtx.h"
+#include "util/cnd_monotonic.h"
 #include "util/u_dynarray.h"
 
 /* The console exposes one graphics queue to a title, and submissions to it run
@@ -73,7 +74,7 @@ struct radv_ps5_queue {
 
    /* Waiters for a sync object to be submitted for signalling. */
    mtx_t sync_lock;
-   cnd_t sync_cond;
+   struct u_cnd_monotonic sync_cond;
 };
 
 /* The process's queue, created by the first winsys; NULL if it cannot be. */

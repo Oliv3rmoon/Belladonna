@@ -62,7 +62,7 @@ radv_ps5_sync_set(struct radv_ps5_sync *sync, bool pending, uint64_t seq)
    sync->pending = pending;
    sync->seq = seq;
    if (pending)
-      cnd_broadcast(&queue->sync_cond);
+      u_cnd_monotonic_broadcast(&queue->sync_cond);
    mtx_unlock(&queue->sync_lock);
 }
 
@@ -95,7 +95,7 @@ radv_ps5_sync_move(struct vk_device *device, struct vk_sync *dst, struct vk_sync
    s->pending = false;
    s->seq = 0;
    if (d->pending)
-      cnd_broadcast(&queue->sync_cond);
+      u_cnd_monotonic_broadcast(&queue->sync_cond);
    mtx_unlock(&queue->sync_lock);
    return VK_SUCCESS;
 }
@@ -162,7 +162,7 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
       const uint64_t wake = MIN2(abs_timeout_ns, now + 1000000);
       until.tv_sec = wake / 1000000000;
       until.tv_nsec = wake % 1000000000;
-      cnd_timedwait(&queue->sync_cond, &queue->sync_lock, &until);
+      u_cnd_monotonic_timedwait(&queue->sync_cond, &queue->sync_lock, &until);
    }
 }
 
@@ -208,7 +208,7 @@ radv_ps5_sync_signal_seq(uint32_t signal_count, const struct vk_sync_signal *sig
       sync->pending = true;
       sync->seq = seq;
    }
-   cnd_broadcast(&queue->sync_cond);
+   u_cnd_monotonic_broadcast(&queue->sync_cond);
    mtx_unlock(&queue->sync_lock);
 }
 

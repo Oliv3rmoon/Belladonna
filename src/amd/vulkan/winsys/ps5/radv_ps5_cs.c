@@ -250,8 +250,12 @@ radv_ps5_cs_execute_secondary(struct ac_cmdbuf *parent_base, struct ac_cmdbuf *c
    (void)allow_ib2;
    struct radv_ps5_cs *const parent = radv_ps5_cs(parent_base);
    struct radv_ps5_cs *const child = radv_ps5_cs(child_base);
-   if (parent->status != VK_SUCCESS || child->status != VK_SUCCESS)
+   if (parent->status != VK_SUCCESS)
       return;
+   if (child->status != VK_SUCCESS) {
+      parent->status = child->status;
+      return;
+   }
    /* Each of the child's chunks lands whole in one chunk of the parent, so
     * the parent's chunk boundaries stay packet boundaries, and the child's
     * splits become the parent's. */
@@ -677,7 +681,7 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
    radv_ps5_note_submission(count, copy_start - claim_start, copy_end - copy_start);
    simple_mtx_unlock(&queue->submit_lock);
    if (submitted != 0) {
-      fprintf(stderr, "radv/ps5: sceAgcDriverSubmitDcb failed: 0x%08x\n", (unsigned)submitted);
+      fprintf(stderr, "radv/ps5: GPU submission failed: 0x%08x\n", (unsigned)submitted);
       return VK_ERROR_DEVICE_LOST;
    }
    ctx->queue_used[submit->ip_type][submit->queue_index] = true;
