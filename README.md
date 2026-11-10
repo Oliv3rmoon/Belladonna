@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/branding/belladonna-logo.png" alt="Belladonna logo: a violet bell flower over a black berry on a star-shaped GPU chip" width="256"></p>
+
 <h1 align="center">Belladonna</h1>
 
 <p align="center">
@@ -26,6 +28,14 @@ Join [nightly on Discord](https://discord.gg/pSqgRU3YP9), complete verification 
 **Belladonna 1.0** focuses on what happens when a game pushes the renderer hard: clearer submission and device-loss diagnostics, corrected completion accounting, safer command-stream allocation and shader memory-failure recovery. The source-inclusive developer bundle has passed targeted regression, allocation-recovery and reproducible build checks.
 
 The upcoming three-day Nightshade insider test is being prepared with this driver linked into the app. Belladonna developer bundles will also be delivered privately. Encrypted package storage and authenticated downloads are being added to the delivery service. Console GPU validation is still pending; no FPS gain or game-specific fix is claimed before testing.
+
+<p align="center">
+  <img src="assets/branding/belladonna-1-banner.jpg" width="100%" alt="Belladonna 1.0, the PS5 Vulkan driver: the power underneath">
+</p>
+<p align="center">
+  <img src="assets/branding/belladonna-1-features.jpg" width="100%" alt="Belladonna 1.0 at a glance: clean restarts, a shader cache that survives, stall reports that say why, safer Vulkan submissions, adaptive recovery, stronger cache checks, command-buffer diagnostics and open source">
+</p>
+<p align="center"><sub>Concept art. Belladonna is a driver bundle for developers, not a standalone app, built on mihawk-99's PS5 Vulkan port.</sub></p>
 
 ## Why Belladonna
 
