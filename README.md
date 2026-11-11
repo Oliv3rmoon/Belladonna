@@ -1,4 +1,6 @@
-<p align="center"><img src="assets/branding/belladonna-logo.png" alt="Belladonna logo: a violet bell flower over a black berry on a star-shaped GPU chip" width="256"></p>
+<p align="center">
+  <img src="assets/branding/herbarium-header.jpg" width="100%" alt="Specimen N° 03, Belladonna (Atropa belladonna): the PS5 Vulkan driver underneath Nightshade">
+</p>
 
 <h1 align="center">Belladonna</h1>
 
