@@ -29,6 +29,7 @@ implementation and its C11 support, and verifies a real timed wait.
 | `test_gs_setup.py` | Production GPU geometry setup arithmetic with real ABI headers, including 64-bit amplified-size wrap, bounded heap exhaustion, and valid draw/count-mask controls |
 | `test_query_bounds.py` | Full query-pool creation/destruction with size overflow, availability-tail overflow, poisoned metadata, initialization/allocation/map failures, and bounded acceleration-structure copy recording |
 | `test_shader_debug_alloc.py` | Transactional shader-debug decoding: four legacy and two RTLD-adapter allocation failures, three cached debug-tail allocation failures, partial-resource cleanup, truncated debug tails, and cache extent/key/section validation with valid legacy/RTLD controls |
+| `test_pipeline_cache_records.py` | Malformed record extents rejected before allocation, valid pipeline cache reads and shader reference cleanup |
 | `test_allocator.py`, also with `--host` | Allocation rounding/narrowing, capture/replay alignment, sparse bounds, primary-map preservation, randomized bitmap/reference checks, concurrent ownership, and search-work measurement |
 | `test-timeout-clock.c` | A real monotonic deadline blocks for its expected interval instead of immediately expiring against wall-clock time |
 
