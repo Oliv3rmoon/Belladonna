@@ -39,6 +39,13 @@ PRELUDE = r'''
 #include <string.h>
 #include "util/macros.h"
 static unsigned alloc_calls, fail_alloc, live_allocations;
+static void *test_malloc(size_t size) {
+   alloc_calls++;
+   if (fail_alloc && alloc_calls == fail_alloc) return NULL;
+   void *p = malloc(size);
+   if (p) live_allocations++;
+   return p;
+}
 static void *test_realloc(void *old, size_t size) {
    alloc_calls++;
    if (fail_alloc && alloc_calls == fail_alloc) return NULL;
@@ -50,9 +57,11 @@ static void *test_realloc(void *old, size_t size) {
 static void test_free(void *p) {
    if (p) { assert(live_allocations); live_allocations--; free(p); }
 }
+#define malloc test_malloc
 #define realloc test_realloc
 #define free test_free
 #include "util/u_dynarray.h"
+#undef malloc
 #undef realloc
 #undef free
 unsigned util_dynarray_is_data_stack_allocated;
@@ -240,16 +249,51 @@ int main(int argc,char **argv) {
       assert(counted==UINT64_C(2)*UINT32_MAX);
    } else if (!strcmp(test,"plan-boundaries")) {
       plan_tests();
+   } else if (!strcmp(test,"short-submit-stack")) {
+      uint32_t tail=0x12345678, end=0x87654321;
+      pre.base.buf=&tail; post.base.buf=&end;
+      info.initial_preamble_cs=pres;info.initial_preamble_count=1;
+      info.postamble_cs=posts;info.postamble_count=1;
+      fail_alloc=1;
+      assert(submit()==VK_SUCCESS && alloc_calls==0);
+      assert(claims==1 && submits==1 && signals==1);
+      assert(claimed_count==3+RADV_PS5_COMPLETION_WORDS);
+      assert(claim_words[0]==tail && claim_words[1]==value && claim_words[2]==end);
+      assert(claim_words[claimed_count-3]==8);
+   } else if (!strcmp(test,"heap-fallback")) {
+      struct radv_ps5_cs_chunk saved[9];
+      uint32_t data[9];
+      for(unsigned i=0;i<ARRAY_SIZE(saved);i++) {
+         data[i]=i;
+         saved[i]=(struct radv_ps5_cs_chunk){&data[i],1,1,true};
+      }
+      main_cs.buf_starts_submission=true;
+      util_dynarray_init_from_stack(&main_cs.chunks,saved,sizeof(saved));main_cs.chunks.size=sizeof(saved);
+      assert(submit()==VK_SUCCESS && alloc_calls==2);
+      assert(claims==1 && submits==1 && signals==1);
+      assert(claimed_count==ARRAY_SIZE(saved)+1+RADV_PS5_COMPLETION_WORDS);
+      assert(!memcmp(claim_words,data,sizeof(data)) && claim_words[ARRAY_SIZE(saved)]==value);
    } else if (!strcmp(test,"oom-partial-pieces")) {
-      struct radv_ps5_cs_chunk saved[]={{&value,1,1,false},{&value,1,1,true}};
+      struct radv_ps5_cs_chunk saved[16];
+      for(unsigned i=0;i<ARRAY_SIZE(saved);i++)
+         saved[i]=(struct radv_ps5_cs_chunk){&value,1,1,false};
       util_dynarray_init_from_stack(&main_cs.chunks,saved,sizeof(saved));main_cs.chunks.size=sizeof(saved);
       fail_alloc=2;
       assert(submit()==VK_ERROR_OUT_OF_HOST_MEMORY);
       assert(!claims && !submits && !signals && queue.submitted_seq==7 && !queue.lost);
    } else if (!strncmp(test,"oom-",4)) {
+      const unsigned room=RADV_PS5_SUBMIT_MAX_DW-RADV_PS5_COMPLETION_WORDS;
+      uint32_t *data=calloc(room,sizeof(*data)); assert(data);
+      struct radv_ps5_cs_chunk saved[8];
+      for(unsigned i=0;i<ARRAY_SIZE(saved);i++)
+         saved[i]=(struct radv_ps5_cs_chunk){&value,1,1,true};
+      saved[0]=(struct radv_ps5_cs_chunk){data,room,room,true};
+      main_cs.buf_starts_submission=true;
+      util_dynarray_init_from_stack(&main_cs.chunks,saved,sizeof(saved));main_cs.chunks.size=sizeof(saved);
       fail_alloc=(unsigned)atoi(test+4);
       assert(submit()==VK_ERROR_OUT_OF_HOST_MEMORY);
       assert(!claims && !submits && !signals && queue.submitted_seq==7 && !queue.lost);
+      free(data);
    } else if (!strncmp(test,"invalid-",8)) {
       pre.status=cont.status=post.status=VK_ERROR_OUT_OF_HOST_MEMORY;
       if (!strcmp(test+8,"main")) main_cs.status=VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -319,7 +363,8 @@ int main(int argc,char **argv) {
 }
 '''
 
-CASES = ("piece-oom", "piece-order", "count-64bit", "plan-boundaries", "oom-1", "oom-2", "oom-3", "oom-partial-pieces",
+CASES = ("piece-oom", "piece-order", "count-64bit", "plan-boundaries", "short-submit-stack", "heap-fallback",
+         "oom-1", "oom-2", "oom-3", "oom-partial-pieces",
          "invalid-main", "invalid-pre", "invalid-continue", "invalid-post", "tess-drain", "tess-set",
          "tess-offchip", "tess-success", "claim-oom", "claim-lost", "wait-error", "lost-queue",
          "empty-submit", "multipart", "multipart-failure", "lost-at-2", "lost-at-3", "lost-at-4", "lost-at-5")

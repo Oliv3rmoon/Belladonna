@@ -807,10 +807,15 @@ radv_ps5_cs_submit(struct radeon_winsys_ctx *rctx, const struct radv_winsys_subm
     * into one AGC submission as long as they fit, and each further AGC
     * submission starts with the preambles again. */
    const uint64_t preamble_words = radv_ps5_count_streams(submit->initial_preamble_cs, submit->initial_preamble_count);
+   /* Small submissions need no staging allocations. Larger plans grow
+    * before taking ownership of space in the GPU ring. */
+   struct radv_ps5_cs_chunk stack_pieces[8];
+   struct radv_ps5_unit stack_units[8];
+   uint32_t stack_starts[1];
    struct util_dynarray pieces, units, starts;
-   util_dynarray_init(&pieces, NULL);
-   util_dynarray_init(&units, NULL);
-   util_dynarray_init(&starts, NULL);
+   util_dynarray_init_from_stack(&pieces, stack_pieces, sizeof(stack_pieces));
+   util_dynarray_init_from_stack(&units, stack_units, sizeof(stack_units));
+   util_dynarray_init_from_stack(&starts, stack_starts, sizeof(stack_starts));
    for (unsigned i = 0; i < submit->cs_count + submit->postamble_count; i++) {
       struct ac_cmdbuf *const stream =
          i < submit->cs_count ? submit->cs_array[i] : submit->postamble_cs[i - submit->cs_count];
