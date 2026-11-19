@@ -308,8 +308,13 @@ const struct vk_pipeline_cache_object_ops radv_pipeline_ops;
 static struct radv_pipeline_cache_object *
 radv_pipeline_cache_object_create(struct vk_device *device, unsigned num_shaders, const void *hash, unsigned data_size)
 {
-   const size_t size =
-      sizeof(struct radv_pipeline_cache_object) + (num_shaders * sizeof(struct radv_shader *)) + data_size;
+   size_t size = sizeof(struct radv_pipeline_cache_object);
+   if (data_size > SIZE_MAX - size)
+      return NULL;
+   size += data_size;
+   if (num_shaders > (SIZE_MAX - size) / sizeof(struct radv_shader *))
+      return NULL;
+   size += num_shaders * sizeof(struct radv_shader *);
 
    struct radv_pipeline_cache_object *object = vk_alloc(&device->alloc, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_CACHE);
    if (!object)
@@ -345,12 +350,25 @@ static struct vk_pipeline_cache_object *
 radv_pipeline_cache_object_deserialize(struct vk_pipeline_cache *cache, const void *key_data, size_t key_size,
                                        struct blob_reader *blob)
 {
-   struct radv_device *device = container_of(cache->base.device, struct radv_device, vk);
-   assert(key_size == BLAKE3_KEY_LEN);
-   unsigned total_size = blob->end - blob->current;
-   unsigned num_shaders = blob_read_uint32(blob);
-   unsigned data_size = blob_read_uint32(blob);
+   if (!key_data || key_size != BLAKE3_KEY_LEN || blob->overrun)
+      return NULL;
 
+   const size_t total_size = blob->end - blob->current;
+   if (total_size > UINT32_MAX)
+      return NULL;
+
+   const unsigned num_shaders = blob_read_uint32(blob);
+   const unsigned data_size = blob_read_uint32(blob);
+   if (blob->overrun)
+      return NULL;
+
+   /* The serialized record contains exactly the shader keys and opaque pipeline data. */
+   const size_t remaining = blob->end - blob->current;
+   if (num_shaders > remaining / sizeof(blake3_hash) ||
+       data_size != remaining - num_shaders * sizeof(blake3_hash))
+      return NULL;
+
+   struct radv_device *device = container_of(cache->base.device, struct radv_device, vk);
    struct radv_pipeline_cache_object *object;
    object = radv_pipeline_cache_object_create(&device->vk, num_shaders, key_data, data_size);
    if (!object)

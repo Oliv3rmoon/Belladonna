@@ -57,9 +57,9 @@ has been exercised on a console.
 - **A cached shader binary is malformed.** A shader entry with the wrong key
   size, a truncated extent, an inconsistent section layout or an unterminated
   string is rejected before it is used. It is treated as a cache miss, so the
-  shader is compiled again. Only the layout of shader entries is checked: the
-  values inside a well-formed entry and the pipeline-level cache entries that
-  list shaders are not validated. `test_shader_debug_alloc.py`.
+  shader is compiled again. Pipeline records also check their key size and
+  declared ranges before allocation and shader lookup.
+  `test_shader_debug_alloc.py`, `test_pipeline_cache_records.py`.
 
 A related compile-time choice is not a recovery path: a final graphics pipeline
 without imported libraries may move its barycentric vertex-order tags away from

@@ -22,7 +22,7 @@ Nothing in this release has been run on a PS5 console. See "Validation" below.
 - Stop writing command packets after a command buffer fails to grow.
 - Release partial work when shader, shader-object or shader debug-data
   allocation fails.
-- Reject malformed cached shader binaries before they are used.
+- Validate cached shader binaries and pipeline record extents before they are used.
 - Check buffer, query-pool, upload and allocator sizes before narrowing them.
 - Move the barycentric vertex-order tags of a closed graphics pipeline to free
   locations when the application uses locations 30/31.
