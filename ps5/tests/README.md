@@ -1,6 +1,7 @@
 # PS5 driver reliability regressions
 
-Run from any directory on macOS or Linux with Python 3 and a C compiler:
+Run from any directory on macOS or Linux with Python 3 and a C compiler (GCC or Clang;
+`CC=gcc` where Clang's sanitizer runtimes are not installed):
 
 ```sh
 bash ps5/tests/run-tests.sh
@@ -19,12 +20,12 @@ implementation and its C11 support, and verifies a real timed wait.
 | --- | --- |
 | `check-sync.py` | A submission completing during a marker poll, 32-bit sequence rollover, stale markers, pending-signal deadlines, host signals, and secondary command-buffer failures |
 | `test_submit_kick.py` | Worker startup success, mutex/condition/thread allocation failures, detach failure, synchronous suspend-point failure, and rejected submissions; each scenario submits twice |
-| `test_videoout.py` | Failed GPU waits never reach scanout; flip/status/vblank errors propagate; present IDs wait for displayed flips, retain history across image reuse, and obey one finite deadline; all 15 registered buffers can queue safely |
+| `test_videoout.py` | Failed GPU waits never reach scanout; flip/status/vblank errors propagate after three attempts, and transient refusals of each recover; present IDs wait for displayed flips, retain history across image reuse, and obey one finite deadline; all 15 registered buffers can queue safely |
 | `test_videoout_creation.py` | Old-swapchain retirement on every replacement attempt, including early validation, native registration, allocation and image failures; queued/held ownership remains valid through destruction |
-| `test_queue_loss.py` | Sticky device loss, real concurrent loss notification, wait-any/mixed stall detection, progress resets, and host-only/short-timeout controls |
+| `test_queue_loss.py` | Sticky device loss, real concurrent loss notification, wait-any/mixed stall detection, progress resets, host-only/short-timeout controls, and the `RADV_PS5_STALL_TIMEOUT_MS` parser, clamps and longer/shorter thresholds |
 | `test_submission.py` | 27 cases: actual Mesa dynarray allocation failures, all stream statuses, tessellation failures, multipart copying, overflow limits, and loss arriving during submission |
 | `test_cs_dump.py` | Bounded dump output, split/trace metadata, all dump modes, and invalid-storage guards |
-| `test_gpu_clock.py` | A timed-out GPU timestamp retains its packet/result storage; late results are drained before a fresh sample; native failures latch loss; normal, host-model, and initialization controls |
+| `test_gpu_clock.py` | A timed-out GPU timestamp retains its packet/result storage; late results are drained before a fresh sample; transient native refusals are resubmitted and persistent ones latch loss; normal, host-model, and initialization controls |
 | `test_graphics_upload.py` | Upload offset/alignment overflow, geometry output sizes above 4 GiB, direct draw count/index sizing, and valid-size/OOM controls |
 | `test_gs_setup.py` | Production GPU geometry setup arithmetic with real ABI headers, including 64-bit amplified-size wrap, bounded heap exhaustion, and valid draw/count-mask controls |
 | `test_query_bounds.py` | Full query-pool creation/destruction with size overflow, availability-tail overflow, poisoned metadata, initialization/allocation/map failures, and bounded acceleration-structure copy recording |
