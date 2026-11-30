@@ -35,6 +35,7 @@ PREAMBLE = r'''
 #include <inttypes.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <pthread.h>
@@ -44,6 +45,8 @@ PREAMBLE = r'''
 #define OS_TIMEOUT_INFINITE UINT64_MAX
 #define RADV_PS5_STALL_NS UINT64_C(10000000000)
 #define RADV_PS5_SPIN_NS UINT64_C(1500000)
+#define RADV_PS5_STALL_MIN_MS UINT64_C(2000)
+#define RADV_PS5_STALL_MAX_MS UINT64_C(120000)
 #define p_atomic_read(p) ((const void *)(p) == (const void *)test_lost_address() ? \
    test_lost_read((const uint32_t *)(p)) : __atomic_load_n(p,__ATOMIC_ACQUIRE))
 #define p_atomic_set(p,v) __atomic_store_n(p,v,__ATOMIC_RELEASE)
@@ -187,6 +190,29 @@ int main(int argc, char **argv) {
       advance_at = now_ns + 8000000000;
       assert(radv_ps5_sync_wait_many(NULL, 2, waits, VK_SYNC_WAIT_ANY, now_ns + 25000000000) == VK_SUCCESS);
       assert(!queue.lost && marker == 3);
+   } else if (!strcmp(argv[1], "stall-timeout-parse")) {
+      assert(radv_ps5_parse_stall_ms(NULL) == RADV_PS5_STALL_NS);
+      assert(radv_ps5_parse_stall_ms("") == RADV_PS5_STALL_NS);
+      assert(radv_ps5_parse_stall_ms("abc") == RADV_PS5_STALL_NS);
+      assert(radv_ps5_parse_stall_ms("-5000") == RADV_PS5_STALL_NS);
+      assert(radv_ps5_parse_stall_ms("30s") == RADV_PS5_STALL_NS);
+      assert(radv_ps5_parse_stall_ms("30000") == UINT64_C(30000000000));
+      assert(radv_ps5_parse_stall_ms("0") == RADV_PS5_STALL_MIN_MS * 1000000);
+      assert(radv_ps5_parse_stall_ms("1") == RADV_PS5_STALL_MIN_MS * 1000000);
+      assert(radv_ps5_parse_stall_ms("120000") == RADV_PS5_STALL_MAX_MS * 1000000);
+      assert(radv_ps5_parse_stall_ms("99999999999999999999999999") == RADV_PS5_STALL_MAX_MS * 1000000);
+   } else if (!strcmp(argv[1], "stall-timeout-longer")) {
+      /* Run with RADV_PS5_STALL_TIMEOUT_MS=30000: 25 s without progress is a timeout, not loss. */
+      assert(radv_ps5_sync_wait_many(NULL, 2, waits, VK_SYNC_WAIT_ANY, now_ns + 25000000000) == VK_TIMEOUT);
+      assert(!queue.lost && dumps == 0);
+      assert(radv_ps5_sync_wait_many(NULL, 2, waits, VK_SYNC_WAIT_ANY, now_ns + 40000000000) == VK_ERROR_DEVICE_LOST);
+      assert(queue.lost && dumps == 1);
+   } else if (!strcmp(argv[1], "stall-timeout-shorter")) {
+      /* Run with RADV_PS5_STALL_TIMEOUT_MS=2500: loss after 2.5 s, not 10. */
+      const uint64_t start = now_ns;
+      assert(!radv_ps5_queue_wait_seq(&queue, 1, OS_TIMEOUT_INFINITE));
+      assert(queue.lost && dumps == 1);
+      assert(now_ns - start > UINT64_C(2500000000) && now_ns - start < UINT64_C(2600000000));
    } else { assert(false); }
    puts(argv[1]);
 }
@@ -204,6 +230,10 @@ def main():
     source += function(winsys, "radv_ps5_queue_is_lost", "static bool radv_ps5_queue_is_lost(struct radv_ps5_queue *q) { return q->lost; }\n")
     source += function(winsys, "radv_ps5_queue_set_lost", "static void radv_ps5_queue_set_lost(struct radv_ps5_queue *q) { q->lost = 1; }\n")
     source += function(winsys, "radv_ps5_queue_poll")
+    source += function(winsys, "radv_ps5_parse_stall_ms",
+                       "static uint64_t radv_ps5_parse_stall_ms(const char *t) { (void)t; return RADV_PS5_STALL_NS; }\n")
+    source += function(winsys, "radv_ps5_stall_ns",
+                       "static uint64_t radv_ps5_stall_ns(void) { return RADV_PS5_STALL_NS; }\n")
     source += function(winsys, "radv_ps5_queue_check_progress", "")
     source += function(winsys, "radv_ps5_queue_wait_seq")
     for name in ("radv_ps5_sync_ready", "radv_ps5_sync_wait_many", "radv_ps5_sync_wait_submitted"):
@@ -215,10 +245,16 @@ def main():
         src.write_text(source)
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-function", "-pthread", "-fsanitize=address,undefined", str(src), "-o", str(exe)], check=True)
+        environments = {"stall-timeout-longer": "30000", "stall-timeout-shorter": "2500"}
         for case in ("wait-any-stall", "mixed-pending-stall", "host-only-timeout", "short-timeout", "sticky-loss",
                      "wait-all-stall", "any-first-completion", "progress-restarts-watchdog", "concurrent-loss",
-                     "single-diagnostic-owner"):
-            result = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=10)
+                     "single-diagnostic-owner", "stall-timeout-parse", "stall-timeout-longer",
+                     "stall-timeout-shorter"):
+            env = dict(os.environ)
+            env.pop("RADV_PS5_STALL_TIMEOUT_MS", None)
+            if case in environments:
+                env["RADV_PS5_STALL_TIMEOUT_MS"] = environments[case]
+            result = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=10, env=env)
             print(f"{case}: {'PASS' if result.returncode == 0 else 'FAIL'}")
             if result.returncode:
                 failed.append(case)
