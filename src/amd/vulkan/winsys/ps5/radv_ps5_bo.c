@@ -244,7 +244,10 @@ radv_ps5_buffer_virtual_bind(struct radeon_winsys *rws, struct radeon_winsys_bo 
 {
    (void)rws;
    struct radv_ps5_bo *const range = radv_ps5_bo(parent);
-   if (!range->sparse || offset > range->memory.bytes || size > range->memory.bytes - offset)
+   /* The platform reservation can be larger than the BO. Its padding is not
+    * part of the resource or the source allocation exposed to RADV. */
+   if (!range->sparse || offset > parent->size || size > parent->size - offset ||
+       (bo && (radv_ps5_bo(bo)->sparse || bo_offset > bo->size || size > bo->size - bo_offset)))
       return VK_ERROR_UNKNOWN;
    uint8_t *const at = (uint8_t *)range->memory.cpu + offset;
    const bool done = bo ? radv_ps5_vrange_bind(at, size, &radv_ps5_bo(bo)->memory, bo_offset)

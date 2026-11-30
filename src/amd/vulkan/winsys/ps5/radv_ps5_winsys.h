@@ -12,6 +12,7 @@
 
 #include "c11/threads.h"
 #include "util/simple_mtx.h"
+#include "util/cnd_monotonic.h"
 #include "util/u_dynarray.h"
 
 /* The console exposes one graphics queue to a title, and submissions to it run
@@ -64,6 +65,12 @@ struct radv_ps5_queue {
    /* Written under submit_lock (submitted) or atomically (completed). */
    uint64_t submitted_seq;
    uint64_t completed_seq;
+   /* Sticky process-wide failure. Never turn failed work into completion or
+    * recycle its command memory merely because the device was lost. */
+   uint32_t lost;
+   /* Timestamp scratch remains owned by the GPU after a query times out.
+    * Protected by submit_lock; only a completed write permits its reuse. */
+   bool clock_pending;
 
    /* The tessellation factor ring AGC holds, and whether it holds RADV's
     * off-chip parameter (submit_lock). */
@@ -73,7 +80,7 @@ struct radv_ps5_queue {
 
    /* Waiters for a sync object to be submitted for signalling. */
    mtx_t sync_lock;
-   cnd_t sync_cond;
+   struct u_cnd_monotonic sync_cond;
 };
 
 /* The process's queue, created by the first winsys; NULL if it cannot be. */
@@ -147,11 +154,11 @@ struct radv_ps5_cs {
    VkResult status;
    /* Finished chunks, oldest first; the current one is base.buf. */
    struct util_dynarray chunks;
-   uint32_t words_in_chunks;
+   uint64_t words_in_chunks;
    /* The current chunk starts at a split, and where in the stream the last
     * split (or the start) is. */
    bool buf_starts_submission;
-   uint32_t split_at;
+   uint64_t split_at;
 };
 
 static inline struct radv_ps5_cs *
@@ -172,6 +179,16 @@ struct radv_ps5_ctx {
    uint64_t tess_factor_ring_va;
    uint32_t tess_factor_ring_size;
 };
+
+/* Atomic loss state shared by every context, sync waiter and submitter. Setting
+ * it wakes waiters and is safe while either queue lock is held. */
+bool radv_ps5_queue_is_lost(struct radv_ps5_queue *queue);
+/* True only for the first thread to latch loss; that thread owns diagnostics. */
+bool radv_ps5_queue_set_lost(struct radv_ps5_queue *queue);
+/* Track an outstanding wait's progress; an idle/host-only wait (seq == 0)
+ * resets its watchdog. Does not free memory or advance completion. */
+bool radv_ps5_queue_check_progress(struct radv_ps5_queue *queue, uint64_t seq, uint64_t completed,
+                                  uint64_t now, uint64_t *last, uint64_t *progress_at);
 
 /* Completion: the sequence the GPU has run up to, read from the marker. */
 uint64_t radv_ps5_queue_poll(struct radv_ps5_queue *queue);

@@ -15,7 +15,7 @@
 typedef struct {
    /* The hardware rotates a primitive's vertices (radv_nir_lower_fs_vertex_order.c): the slot of the first one is found
     * from the tags the pre-rasterization stage exports, not from the pixel shader's provoking vertex argument. */
-   bool ps5_vertex_order;
+   const struct radv_nir_vertex_tags *tags;
    bool dynamic_rasterization_samples;
    unsigned num_rasterization_samples;
    unsigned num_raster_vertices_per_prim;
@@ -140,9 +140,9 @@ lower_line(nir_builder *b, const lower_fs_barycentric_state *state, nir_def *p1,
    coords[0] = nir_fsub_imm(b, 1.0f, coords[1]);
    coords[2] = nir_imm_float(b, 0.0f);
 
-   if (state->ps5_vertex_order) {
+   if (state->tags) {
       /* The line's vertices arrive swapped when the first one is in the second slot. */
-      nir_def *swapped = nir_ieq_imm(b, radv_nir_ps5_vertex_order_slot(b, 2), 1);
+      nir_def *swapped = nir_ieq_imm(b, radv_nir_ps5_vertex_order_slot(b, 2, state->tags), 1);
       nir_def *first = coords[0];
       coords[0] = nir_bcsel(b, swapped, coords[1], first);
       coords[1] = nir_bcsel(b, swapped, first, coords[1]);
@@ -164,8 +164,8 @@ lower_triangle(nir_builder *b, const lower_fs_barycentric_state *state, nir_def 
     */
    nir_def *provoking_vtx_id;
    nir_def *provoking_vtx = NULL;
-   if (state->ps5_vertex_order) {
-      provoking_vtx_id = radv_nir_ps5_vertex_order_slot(b, 3);
+   if (state->tags) {
+      provoking_vtx_id = radv_nir_ps5_vertex_order_slot(b, 3, state->tags);
    } else {
       nir_def *quad_id = nir_ushr_imm(b, nir_load_subgroup_invocation(b), 2);
       provoking_vtx = nir_load_provoking_vtx_amd(b);
@@ -268,10 +268,10 @@ lower_load_barycentric_coord(nir_builder *b, nir_intrinsic_instr *intrin, void *
 
 bool
 radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
-                              unsigned num_raster_vertices_per_prim)
+                              unsigned num_raster_vertices_per_prim, const struct radv_nir_vertex_tags *tags)
 {
    lower_fs_barycentric_state state = {
-      .ps5_vertex_order = radv_nir_ps5_vertex_order_enabled(shader),
+      .tags = tags,
       .dynamic_rasterization_samples = gfx_state->dynamic_rasterization_samples,
       .num_rasterization_samples = gfx_state->ms.rasterization_samples,
       .num_raster_vertices_per_prim = num_raster_vertices_per_prim,

@@ -55,18 +55,34 @@ bool radv_nir_lower_fs_intrinsics(nir_shader *nir, const struct radv_shader_stag
 
 bool radv_nir_lower_fs_input_attachment(nir_shader *nir);
 
+/* Whole-location tag interface. Independent stages use the fixed default ABI;
+ * a closed pipeline can choose locations vacant in both application interfaces. */
+struct radv_nir_vertex_tags {
+   unsigned flat_location;
+   unsigned vertex_location;
+};
+
+#define RADV_NIR_VERTEX_TAGS_DEFAULT {VARYING_SLOT_VAR0 + 30, VARYING_SLOT_VAR0 + 31}
+
+bool radv_nir_allocate_vertex_tags(const nir_shader *fs, const nir_shader *producer,
+                                  struct radv_nir_vertex_tags *tags);
+
 bool radv_nir_lower_fs_barycentric(nir_shader *shader, const struct radv_graphics_state_key *gfx_state,
-                                   unsigned num_raster_vertices_per_prim);
+                                   unsigned num_raster_vertices_per_prim, const struct radv_nir_vertex_tags *tags);
 
 /* Per-vertex fragment inputs in the primitive's vertex order on a GPU whose SPI rotates them (the PS5's). */
-bool radv_nir_lower_fs_vertex_order(nir_shader *fs, unsigned num_raster_vertices_per_prim);
+bool radv_nir_lower_fs_vertex_order(nir_shader *fs, unsigned num_raster_vertices_per_prim,
+                                     const struct radv_nir_vertex_tags *tags);
 
-bool radv_nir_ps5_vertex_order_enabled(nir_shader *fs);
+bool radv_nir_fs_needs_vertex_tags(nir_shader *fs);
+
+int radv_nir_vertex_tags_overlap(const nir_shader *nir, nir_variable_mode mode);
 
 struct nir_builder;
-nir_def *radv_nir_ps5_vertex_order_slot(struct nir_builder *b, unsigned num_raster_vertices_per_prim);
+nir_def *radv_nir_ps5_vertex_order_slot(struct nir_builder *b, unsigned num_raster_vertices_per_prim,
+                                        const struct radv_nir_vertex_tags *tags);
 
-bool radv_nir_export_vertex_tags(nir_shader *nir, bool provoking_last);
+bool radv_nir_export_vertex_tags(nir_shader *nir, bool provoking_last, const struct radv_nir_vertex_tags *tags);
 
 bool radv_nir_lower_intrinsics_early(nir_shader *nir, bool lower_view_index_to_zero);
 
