@@ -50,6 +50,7 @@
 #include "util/cnd_monotonic.h"
 #include "util/macros.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 #include "util/u_math.h"
 #include "vk_device.h"
 #include "vk_instance.h"
@@ -79,6 +80,14 @@
  * (a 120 Hz mode that requires VRR), which turns the system's VRR off; retail titles with VRR
  * declare 0x40 with 0x40000. VideoOut itself grants mode 15 or refuses it. */
 #define VIDEOOUT_ATTRIBUTE3_HIGH_FRAME_RATE 0x40u
+/* How many times a VideoOut call that reads flip status, waits for a vblank or
+ * submits a flip is made before the surface is given up as lost. Belladonna 1.0
+ * gave it up on the first failure, so one transient refusal (a full flip queue,
+ * a status read racing a mode change) froze the picture for the rest of the
+ * session. A failure that persists is still surface loss. */
+#define VIDEOOUT_CALL_ATTEMPTS 3u
+/* At most this many VideoOut failures are written to stderr per process. */
+#define VIDEOOUT_FAILURE_REPORTS 32u
 
 #if !defined(__PROSPERO__)
 /* The host model: flips show at once and a vblank comes every millisecond,
@@ -526,6 +535,19 @@ videoout_register_locked(const struct wsi_videoout_size *size, const struct wsi_
    return VK_SUCCESS;
 }
 
+/* Says on stderr that a VideoOut call failed (attempt of
+ * VIDEOOUT_CALL_ATTEMPTS), with its result, so a picture that stops leaves a
+ * line in the log. Bounded so a failure that repeats cannot flood it. */
+static void
+videoout_report_failure(const char *call, int result, uint32_t attempt)
+{
+   static uint32_t reported;
+   if (p_atomic_inc_return(&reported) > VIDEOOUT_FAILURE_REPORTS)
+      return;
+   fprintf(stderr, "wsi/videoout: %s failed: 0x%08x (attempt %u of %u%s)\n", call, (unsigned)result, attempt,
+           VIDEOOUT_CALL_ATTEMPTS, attempt == VIDEOOUT_CALL_ATTEMPTS ? ", surface lost" : ", retrying");
+}
+
 static VkResult
 videoout_shown_argument_locked(int64_t *shown)
 {
@@ -533,8 +555,15 @@ videoout_shown_argument_locked(int64_t *shown)
    *shown = 0;
    if (videoout_output.flip_argument == 0)
       return VK_SUCCESS;
-   if (sceVideoOutGetFlipStatus(videoout_output.handle, status) != 0)
-      return VK_ERROR_SURFACE_LOST_KHR;
+   /* A status read takes microseconds; it is retried at once, under the lock. */
+   for (uint32_t attempt = 1;; attempt++) {
+      const int result = sceVideoOutGetFlipStatus(videoout_output.handle, status);
+      if (result == 0)
+         break;
+      videoout_report_failure("sceVideoOutGetFlipStatus", result, attempt);
+      if (attempt == VIDEOOUT_CALL_ATTEMPTS)
+         return VK_ERROR_SURFACE_LOST_KHR;
+   }
    *shown = (int64_t)status[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT];
    return VK_SUCCESS;
 }
@@ -566,7 +595,10 @@ videoout_flip_thread(void *data)
        * stop flipping this chain and return its first error to the caller. */
       if (chain->status == VK_SUCCESS && waited != VK_SUCCESS)
          chain->status = waited;
-      if (chain->status == VK_SUCCESS) {
+      /* A refused flip (VideoOut's flip queue can be full) is tried again
+       * after the next vblank, with the lock released so acquires go on. The
+       * buffer stays pending meanwhile, so nothing renders into it. */
+      for (uint32_t attempt = 1; chain->status == VK_SUCCESS; attempt++) {
          const int64_t argument = out->flip_argument + 1;
          const int result = sceVideoOutSubmitFlip(out->handle, (int32_t)present.buffer, PS5_VIDEO_OUT_FLIP_VSYNC,
                                                   argument);
@@ -576,11 +608,17 @@ videoout_flip_thread(void *data)
             const uint32_t index = present.buffer - chain->first;
             chain->presents[index].id = present.present_id;
             chain->presents[index].argument = argument;
-         } else {
-            chain->status = VK_ERROR_SURFACE_LOST_KHR;
-            fprintf(stderr, "wsi/videoout: sceVideoOutSubmitFlip(%u) failed: 0x%08x\n", present.buffer,
-                    (unsigned)result);
+            break;
          }
+         videoout_report_failure("sceVideoOutSubmitFlip", result, attempt);
+         if (attempt == VIDEOOUT_CALL_ATTEMPTS) {
+            chain->status = VK_ERROR_SURFACE_LOST_KHR;
+            break;
+         }
+         const int handle = out->handle;
+         mtx_unlock(&out->lock);
+         sceVideoOutWaitVblank(handle);
+         mtx_lock(&out->lock);
       }
       out->buffer[present.buffer].pending = false;
       out->queue_head = (out->queue_head + 1) % ARRAY_SIZE(out->queue);
@@ -1059,7 +1097,13 @@ videoout_wait_locked(struct wsi_videoout_output *out, uint64_t deadline, bool vb
    if (vblank && deadline == UINT64_MAX) {
       const int handle = out->handle;
       mtx_unlock(&out->lock);
-      const int result = sceVideoOutWaitVblank(handle);
+      int result = 0;
+      for (uint32_t attempt = 1; attempt <= VIDEOOUT_CALL_ATTEMPTS; attempt++) {
+         result = sceVideoOutWaitVblank(handle);
+         if (result == 0)
+            break;
+         videoout_report_failure("sceVideoOutWaitVblank", result, attempt);
+      }
       mtx_lock(&out->lock);
       return result == 0 ? VK_SUCCESS : VK_ERROR_SURFACE_LOST_KHR;
    }
