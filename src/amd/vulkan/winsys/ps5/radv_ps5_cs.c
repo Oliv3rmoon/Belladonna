@@ -432,6 +432,11 @@ radv_ps5_completion_words(uint32_t *words, uint64_t marker_address, uint32_t val
  * packet and its value live in the marker's page, past the marker. */
 #define RADV_PS5_CLOCK_WORDS_OFFSET 1024
 #define RADV_PS5_CLOCK_VALUE_OFFSET 2048
+/* A refused clock submission is made again this many times in all before the
+ * device is given up as lost. Submitting the same packet again is harmless even
+ * when AGC did read the refused one: both write the timestamp to the same slot,
+ * and the first to land is the sample. */
+#define RADV_PS5_CLOCK_SUBMIT_ATTEMPTS 3u
 
 /* A timeout does not cancel a packet already submitted to AGC. Preserve the
  * shared packet/result until its bottom-of-pipe timestamp has actually landed.
@@ -496,12 +501,20 @@ radv_ps5_read_gpu_clock(void)
    words[7] = 0;
    uint64_t clock = 0;
    queue->clock_pending = true;
-   if (radv_ps5_submit(words, 8, NULL, 0) == 0) {
-      if (radv_ps5_wait_gpu_clock(queue, value, deadline))
-         clock = *value;
-   } else {
-      /* Native failure does not prove that AGC never consumed the packet. */
-      radv_ps5_queue_set_lost(queue);
+   for (uint32_t attempt = 1;; attempt++) {
+      const int result = radv_ps5_submit(words, 8, NULL, 0);
+      if (result == 0) {
+         if (radv_ps5_wait_gpu_clock(queue, value, deadline))
+            clock = *value;
+         break;
+      }
+      fprintf(stderr, "radv/ps5: GPU clock submission failed: 0x%08x (attempt %u of %u)\n", (unsigned)result,
+              attempt, RADV_PS5_CLOCK_SUBMIT_ATTEMPTS);
+      if (attempt == RADV_PS5_CLOCK_SUBMIT_ATTEMPTS) {
+         /* Native failure does not prove that AGC never consumed the packet. */
+         radv_ps5_queue_set_lost(queue);
+         break;
+      }
    }
    simple_mtx_unlock(&queue->submit_lock);
    return clock;
