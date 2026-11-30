@@ -155,7 +155,7 @@ radv_ps5_stall_read(uint64_t address, uint32_t *value)
 }
 
 /* ProsperoEden (tools/patch-radv-submission-dump.py): when a submission's words stop making
- * progress for the stall threshold (radv_ps5_stall_ns), say what the stuck submission and the ones queued behind it
+ * progress for RADV_PS5_STALL_NS, say what the stuck submission and the ones queued behind it
  * carry, before the console is gone. Nothing here runs until the ten-second wait trips, but for
  * radv_ps5_record_submission (a few stores per submission) and radv_ps5_note_shader (a few per
  * shader, at pipeline creation). */
