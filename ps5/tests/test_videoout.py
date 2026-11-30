@@ -41,6 +41,8 @@ PREAMBLE = r'''
 #define PS5_VIDEO_OUT_FLIP_VSYNC 1
 #define PS5_VIDEO_OUT_FLIP_STATUS_WORDS 16
 #define PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT 3
+#define VIDEOOUT_CALL_ATTEMPTS 3u
+#define VIDEOOUT_FAILURE_REPORTS 32u
 #define VK_SUCCESS 0
 #define VK_NOT_READY 1
 #define VK_TIMEOUT 2
@@ -100,6 +102,9 @@ static struct wsi_videoout_output videoout_output;
 static VkResult fence_result;
 static int flip_result, flips, fence_waits, mono_waits, realtime_waits;
 static int status_result, vblank_result, vblank_waits;
+static int status_failures, vblank_failures, flip_failures, status_reads;
+static bool show_on_vblank;
+static uint32_t p_atomic_inc_return(uint32_t *v) { return ++*v; }
 static VkResult semaphore_result;
 static bool retire_during_semaphore;
 static uint64_t semaphore_elapsed, show_at;
@@ -124,13 +129,21 @@ static uint64_t os_time_get_absolute_timeout(uint64_t t) {
     return t > UINT64_MAX - now_ns ? UINT64_MAX : t + now_ns;
 }
 static int thrd_create(thrd_t *t, int (*fn)(void *), void *p) { return thrd_success; }
+/* *_failures: that many calls fail (-2) before the call's *_result applies. */
 static int sceVideoOutSubmitFlip(int h, int32_t b, uint32_t m, int64_t a) {
-    flips++; return flip_result;
+    flips++; if (flip_failures > 0) { flip_failures--; return -2; } return flip_result;
 }
 static int sceVideoOutGetFlipStatus(int h, uint64_t *s) {
+    status_reads++;
+    if (status_failures > 0) { status_failures--; return -2; }
     s[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT] = shown; return status_result;
 }
-static int sceVideoOutWaitVblank(int h) { vblank_waits++; now_ns += 16666667; return vblank_result; }
+static int sceVideoOutWaitVblank(int h) {
+    vblank_waits++; now_ns += 16666667;
+    if (vblank_failures > 0) { vblank_failures--; return -2; }
+    if (show_on_vblank && vblank_result == 0) shown = videoout_output.flip_argument;
+    return vblank_result;
+}
 static VkResult wait_fence(int d, int n, const VkFence *f, int all, uint64_t t) {
     fence_waits++; return fence_result;
 }
@@ -152,6 +165,7 @@ static void reset(struct wsi_videoout_swapchain *chain) {
     fence_result = VK_SUCCESS; flip_result = 0;
     flips = fence_waits = mono_waits = realtime_waits = 0;
     status_result = vblank_result = vblank_waits = 0;
+    status_failures = vblank_failures = flip_failures = status_reads = 0; show_on_vblank = false;
     semaphore_result = VK_SUCCESS; semaphore_elapsed = show_at = 0; retire_during_semaphore = false;
     now_ns = 1000000000; shown = 0;
 }
@@ -174,7 +188,8 @@ int main(int argc, char **argv) {
         enqueue(&chain, 0); enqueue(&chain, 1);
         flip_result = -1;
         videoout_flip_thread(NULL);
-        assert(flips == 1);
+        /* Each attempt after the first waits one vblank; the second present is not flipped. */
+        assert(flips == (int)VIDEOOUT_CALL_ATTEMPTS && vblank_waits == (int)VIDEOOUT_CALL_ATTEMPTS - 1);
         assert(chain.status == VK_ERROR_SURFACE_LOST_KHR);
         assert(chain.in_flight == 0 && videoout_output.queue_count == 0);
         assert(videoout_output.flip_argument == 0);
@@ -283,14 +298,41 @@ int main(int argc, char **argv) {
         uint32_t index = UINT32_MAX;
         VkAcquireNextImageInfoKHR info = {.timeout = 0};
         assert(videoout_swapchain_acquire_next_image(&chain.base, &info, &index) == VK_ERROR_SURFACE_LOST_KHR);
-        assert(index == UINT32_MAX);
+        assert(index == UINT32_MAX && status_reads == (int)VIDEOOUT_CALL_ATTEMPTS);
+    } else if (!strcmp(argv[1], "status-transient")) {
+        /* Two failed reads, then the third succeeds: the chain lives on. */
+        enqueue(&chain, 0); videoout_flip_thread(NULL); shown = 1;
+        status_failures = VIDEOOUT_CALL_ATTEMPTS - 1;
+        uint32_t index = UINT32_MAX;
+        VkAcquireNextImageInfoKHR info = {.timeout = 0};
+        assert(videoout_swapchain_acquire_next_image(&chain.base, &info, &index) == VK_SUCCESS);
+        assert(chain.status == VK_SUCCESS && index == 1 && status_reads == (int)VIDEOOUT_CALL_ATTEMPTS);
+    } else if (!strcmp(argv[1], "flip-transient")) {
+        /* A refused flip waits a vblank and is submitted again with the same argument. */
+        enqueue(&chain, 0); enqueue(&chain, 1);
+        flip_failures = VIDEOOUT_CALL_ATTEMPTS - 1;
+        videoout_flip_thread(NULL);
+        assert(chain.status == VK_SUCCESS);
+        assert(flips == (int)VIDEOOUT_CALL_ATTEMPTS + 1 && vblank_waits == (int)VIDEOOUT_CALL_ATTEMPTS - 1);
+        assert(videoout_output.flip_argument == 2 && videoout_output.buffer[0].argument == 1);
+        assert(videoout_output.buffer[1].argument == 2 && chain.in_flight == 0);
+    } else if (!strcmp(argv[1], "vblank-transient")) {
+        /* Every buffer waits for a flip not yet shown; the vblank wait fails
+         * twice, then a vblank comes and shows them. */
+        videoout_output.flip_argument = 3;
+        for (unsigned i = 0; i < 3; i++) videoout_output.buffer[i].argument = i + 1;
+        vblank_failures = VIDEOOUT_CALL_ATTEMPTS - 1; show_on_vblank = true;
+        uint32_t index = UINT32_MAX;
+        VkAcquireNextImageInfoKHR info = {.timeout = UINT64_MAX};
+        assert(videoout_swapchain_acquire_next_image(&chain.base, &info, &index) == VK_SUCCESS);
+        assert(chain.status == VK_SUCCESS && index == 0 && vblank_waits == (int)VIDEOOUT_CALL_ATTEMPTS);
     } else if (!strcmp(argv[1], "vblank-error")) {
         videoout_output.flip_argument = 3; vblank_result = -1;
         for (unsigned i = 0; i < 3; i++) videoout_output.buffer[i].argument = i + 1;
         uint32_t index = UINT32_MAX;
         VkAcquireNextImageInfoKHR info = {.timeout = UINT64_MAX};
         assert(videoout_swapchain_acquire_next_image(&chain.base, &info, &index) == VK_ERROR_SURFACE_LOST_KHR);
-        assert(vblank_waits == 1 && index == UINT32_MAX);
+        assert(vblank_waits == (int)VIDEOOUT_CALL_ATTEMPTS && index == UINT32_MAX);
     } else if (!strcmp(argv[1], "all-buffer-sets")) {
         struct wsi_videoout_swapchain chains[3];
         videoout_output.set_count = 3;
@@ -314,7 +356,7 @@ def main():
     args = parser.parse_args()
     source = args.source.read_text()
     helpers = "\n".join(function(source, name) for name in
-        ("videoout_update_present_id_locked", "videoout_wait_locked") if "\n" + name + "(" in source)
+        ("videoout_report_failure", "videoout_update_present_id_locked", "videoout_wait_locked") if "\n" + name + "(" in source)
     functions = "\n".join(function(source, name) for name in (
         "videoout_shown_argument_locked", "videoout_flip_thread",
         "videoout_free_buffer_locked", "videoout_swapchain_acquire_next_image",
@@ -331,7 +373,8 @@ def main():
         for case in ("fence-error", "flip-error", "propagate-error", "monotonic-timeout", "success", "retired",
                      "present-wait-display", "present-wait-time-budget", "present-wait-delayed-display",
                      "present-wait-error", "present-wait-retired", "present-wait-semaphore-error", "present-history-reuse",
-                     "present-chain-isolation", "finite-vblank-timeout", "status-error", "vblank-error", "all-buffer-sets"):
+                     "present-chain-isolation", "finite-vblank-timeout", "status-error", "status-transient", "flip-transient", "vblank-transient",
+                     "vblank-error", "all-buffer-sets"):
             try:
                 result = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=3)
             except subprocess.TimeoutExpired:
