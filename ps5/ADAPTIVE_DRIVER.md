@@ -40,7 +40,25 @@ has been exercised on a console.
   for ten seconds marks the device lost for every queue user, prints the stall
   report once, keeps the memory of incomplete submissions and rejects new work with
   `VK_ERROR_DEVICE_LOST`. The driver does not reset the GPU or restart the
-  device. `test_queue_loss.py`.
+  device. `RADV_PS5_STALL_TIMEOUT_MS` (a decimal number of milliseconds, read
+  once per process, clamped to 2000-120000) replaces the ten seconds; anything
+  else keeps them, and a changed value is printed as
+  `radv/ps5: GPU stall timeout N ms`. `test_queue_loss.py`.
+
+### Retry
+
+- **VideoOut refuses a call.** Reading which flip is on screen, an infinite wait
+  for the next vblank and submitting a flip are each made up to three times
+  before the swapchain's surface is lost. A refused flip waits one vblank, with
+  the output lock released, before it is submitted again; its buffer stays
+  pending meanwhile. Every failure is printed, with its result, as
+  `wsi/videoout: <call> failed: 0x... (attempt N of 3, retrying|surface lost)`,
+  the first 32 in a process. `test_videoout.py`.
+- **The GPU clock packet is refused.** A timestamp read submits the same
+  bottom-of-pipe packet up to three times, printing
+  `radv/ps5: GPU clock submission failed`, before it marks the device lost.
+  Resubmitting is safe even when AGC consumed the refused packet: both write the
+  timestamp to the same slot. `test_gpu_clock.py`.
 
 ### Fall back
 
