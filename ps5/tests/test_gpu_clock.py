@@ -52,7 +52,7 @@ struct radv_ps5_queue {
 static _Alignas(64) unsigned char page[4096];
 static struct radv_ps5_queue queue;
 static bool runs_gpu = true, no_queue, complete_now, native_failure, lose_on_flush, complete_on_loss;
-static unsigned submissions, flushes;
+static unsigned submissions, flushes, native_failures;
 static int64_t now_ns;
 static uint64_t next_clock = 12345;
 static bool radv_ps5_platform_runs_gpu(void) { return runs_gpu; }
@@ -73,6 +73,7 @@ static int radv_ps5_submit(uint32_t *words, uint32_t count, volatile uint32_t *m
    assert(queue.submit_lock && count == 8 && !marker && !value);
    submissions++;
    if (native_failure) return -1;
+   if (native_failures) { native_failures--; return -2; }
    if (complete_now) {
       const uintptr_t address = (uint64_t)words[3] | ((uint64_t)words[4] << 32);
       *(volatile uint64_t *)address = next_clock++;
@@ -103,12 +104,18 @@ int main(int argc, char **argv) {
       complete_now = true;
       assert(radv_ps5_read_gpu_clock() == 12345);
       assert(submissions == 2 && !queue.clock_pending && !queue.lost);
+   } else if (!strcmp(argv[1], "transient-native-error")) {
+      /* Refused twice, accepted the third time: a sample, not device loss. */
+      native_failures = RADV_PS5_CLOCK_SUBMIT_ATTEMPTS - 1; complete_now = true;
+      assert(radv_ps5_read_gpu_clock() == 12345);
+      assert(submissions == RADV_PS5_CLOCK_SUBMIT_ATTEMPTS && !queue.lost && !queue.clock_pending);
+      assert(radv_ps5_read_gpu_clock() == 12346 && submissions == RADV_PS5_CLOCK_SUBMIT_ATTEMPTS + 1);
    } else if (!strcmp(argv[1], "native-error-latches-loss")) {
       native_failure = true;
-      assert(radv_ps5_read_gpu_clock() == 0 && submissions == 1);
+      assert(radv_ps5_read_gpu_clock() == 0 && submissions == RADV_PS5_CLOCK_SUBMIT_ATTEMPTS);
       assert(queue.lost && queue.clock_pending);
       native_failure = false; complete_now = true;
-      assert(radv_ps5_read_gpu_clock() == 0 && submissions == 1);
+      assert(radv_ps5_read_gpu_clock() == 0 && submissions == RADV_PS5_CLOCK_SUBMIT_ATTEMPTS);
    } else if (!strcmp(argv[1], "loss-during-wait")) {
       lose_on_flush = true;
       assert(radv_ps5_read_gpu_clock() == 0 && submissions == 1);
@@ -139,6 +146,8 @@ def main():
     args = parser.parse_args()
     production = args.source.read_text()
     defines = "\n".join(re.findall(r"^#define RADV_PS5_CLOCK_.*$", production, re.M)) + "\n"
+    if "RADV_PS5_CLOCK_SUBMIT_ATTEMPTS" not in defines:
+        defines += "#define RADV_PS5_CLOCK_SUBMIT_ATTEMPTS 3u\n"
     source = PRELUDE + defines + function(production, "radv_ps5_wait_gpu_clock", optional=True)
     source += function(production, "radv_ps5_read_gpu_clock") + TESTS
     failures = 0
@@ -147,7 +156,8 @@ def main():
         src.write_text(source)
         subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
                         "-Wno-unused-function", "-fsanitize=address,undefined", str(src), "-o", str(exe)], check=True)
-        for case in ("success", "timeout-keeps-scratch", "late-result-is-not-fresh", "native-error-latches-loss",
+        for case in ("success", "timeout-keeps-scratch", "late-result-is-not-fresh", "transient-native-error",
+                     "native-error-latches-loss",
                      "loss-during-wait", "loss-during-drain", "already-lost", "host-model", "initialization-failed"):
             result = subprocess.run([str(exe), case], capture_output=True, text=True, timeout=10)
             print(f"{case}: {'PASS' if result.returncode == 0 else 'FAIL'}")
