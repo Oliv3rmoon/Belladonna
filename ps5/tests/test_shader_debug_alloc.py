@@ -271,7 +271,11 @@ static void cache_cases(void) {
 }
 int main(int argc,char **argv) {
  if(argc>1&&!strcmp(argv[1],"malformed-only")){malformed_cases();return 0;}
- if(argc==1)decode_cases();cache_cases();malformed_cases();section_cases();return 0;
+ if(argc==1){decode_cases();}
+ cache_cases();
+ malformed_cases();
+ section_cases();
+ return 0;
 }
 '''
 with tempfile.TemporaryDirectory() as td:
