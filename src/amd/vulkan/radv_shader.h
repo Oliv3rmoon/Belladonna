@@ -144,7 +144,8 @@ struct radv_graphics_state_key {
    uint32_t dynamic_line_rast_mode : 1;
    uint32_t enable_remove_point_size : 1;
    uint32_t dcc_decompress_gfx11 : 1;
-   uint32_t reserved : 12;
+   uint32_t ps5_relocate_vertex_tags : 1; /* closed producer/FS compilation; part of the pipeline cache key */
+   uint32_t reserved : 11;
 
    struct {
       uint8_t topology;
@@ -491,6 +492,8 @@ struct radv_shader_debug_info {
    struct ac_shader_debug_info *debug_info;
    uint32_t debug_info_count;
 };
+
+void radv_shader_debug_info_finish(struct radv_shader_debug_info *dbg);
 
 struct radv_shader {
    struct vk_pipeline_cache_object base;

@@ -2037,7 +2037,7 @@ radv_create_query_pool(struct radv_device *device, const VkQueryPoolCreateInfo *
                                 : sizeof(struct radv_query_pool);
 
    struct radv_query_pool *pool =
-      vk_alloc2(&device->vk.alloc, pAllocator, pool_struct_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      vk_zalloc2(&device->vk.alloc, pAllocator, pool_struct_size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
 
    if (!pool)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -2125,11 +2125,20 @@ radv_create_query_pool(struct radv_device *device, const VkQueryPoolCreateInfo *
       UNREACHABLE("creating unhandled query type");
    }
 
-   pool->availability_offset = pool->stride * pCreateInfo->queryCount;
-   pool->size = pool->availability_offset;
-   if (pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS ||
-       (pCreateInfo->queryType == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT && pdev->info.gfx_level >= GFX11))
-      pool->size += 4 * pCreateInfo->queryCount;
+   /* Query offsets and the shader copy paths are 32-bit. Widen before the
+    * products, then reject layouts those paths cannot address. In particular,
+    * an overflowing query count must not allocate a smaller backing BO. */
+   const uint64_t availability_offset = (uint64_t)pool->stride * pCreateInfo->queryCount;
+   const bool needs_availability = pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS ||
+                                  (pCreateInfo->queryType == VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT &&
+                                   pdev->info.gfx_level >= GFX11);
+   const uint64_t availability_bytes = needs_availability ? UINT64_C(4) * pCreateInfo->queryCount : 0;
+   if (availability_offset > UINT32_MAX || availability_bytes > UINT32_MAX - availability_offset) {
+      radv_destroy_query_pool(device, pAllocator, pool);
+      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+   pool->availability_offset = (uint32_t)availability_offset;
+   pool->size = availability_offset + availability_bytes;
 
    result = radv_bo_create(device, &pool->vk.base, pool->size, 64, RADEON_DOMAIN_GTT,
                            RADEON_FLAG_NO_INTERPROCESS_SHARING, RADV_BO_PRIORITY_QUERY_POOL, 0, false, &pool->bo);
@@ -2974,8 +2983,6 @@ radv_CmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer commandBuffer, 
 
    radv_emit_cache_flush(cmd_buffer);
 
-   ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 6 * accelerationStructureCount);
-
    for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
       VK_FROM_HANDLE(vk_acceleration_structure, accel_struct, pAccelerationStructures[i]);
       uint64_t va = vk_acceleration_structure_get_va(accel_struct);
@@ -2997,11 +3004,13 @@ radv_CmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer commandBuffer, 
          UNREACHABLE("Unhandle accel struct query type.");
       }
 
+      /* Keep each COPY_DATA packet intact without multiplying an unbounded
+       * application count into one command-stream reservation. */
+      ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 6);
       ac_emit_cp_copy_data(cs->b, COPY_DATA_SRC_MEM, COPY_DATA_DST_MEM, va, query_va,
                            AC_CP_COPY_DATA_WR_CONFIRM | AC_CP_COPY_DATA_COUNT_SEL, false);
 
+      assert(cs->b->cdw <= cdw_max);
       query_va += pool->stride;
    }
-
-   assert(cs->b->cdw <= cdw_max);
 }

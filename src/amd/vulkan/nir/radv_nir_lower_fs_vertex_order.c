@@ -17,7 +17,9 @@
  * rest follow it in the primitive's order.
  *
  * Each tag is a hash of the vertex's clip-space position, so it tells the three vertices of any primitive that has an area
- * apart (the first hash tried cancelled the sign bit of (-1, -1) and (1, 1): the CTS's own quad found it). Two driver-owned locations carry them, the last two a varying can use; a program using them as well loses them.
+ * apart (the first hash tried cancelled the sign bit of (-1, -1) and (1, 1): the CTS's own quad found it).
+ * Two whole varying locations carry the tags. Independent shaders use locations 30/31; a closed pipeline can choose
+ * locations vacant in both application interfaces. The compiler rejects unavailable interfaces before rewriting IO.
  */
 
 #include "nir/nir.h"
@@ -43,9 +45,9 @@ find_variable(nir_shader *nir, nir_variable_mode mode, unsigned location)
 }
 
 static bool
-is_tag_location(unsigned location)
+is_tag_location(unsigned location, const struct radv_nir_vertex_tags *tags)
 {
-   return location == PS5_TAG_FLAT_LOCATION || location == PS5_TAG_VERTEX_LOCATION;
+   return location == tags->flat_location || location == tags->vertex_location;
 }
 
 static bool
@@ -76,10 +78,81 @@ static bool
 has_per_vertex_inputs(nir_shader *nir)
 {
    nir_foreach_shader_in_variable (var, nir) {
-      if (var->data.per_vertex && !is_tag_location(var->data.location))
+      if (var->data.per_vertex)
          return true;
    }
    return false;
+}
+
+/* Inspect application IO before creating the driver's variables. Per-vertex
+ * fragment arrays carry the primitive's vertices in their outer dimension;
+ * that dimension does not consume additional varying locations. */
+int
+radv_nir_vertex_tags_overlap(const nir_shader *nir, nir_variable_mode mode)
+{
+   nir_foreach_variable_with_modes (var, nir, mode) {
+      if (var->data.location < VARYING_SLOT_VAR0 || var->data.patch)
+         continue;
+      const struct glsl_type *type = var->type;
+      if (nir_is_arrayed_io(var, nir->info.stage))
+         type = glsl_get_array_element(type);
+      const unsigned slots = nir_variable_count_slots(var, type);
+      for (unsigned tag = PS5_TAG_FLAT_LOCATION; tag <= PS5_TAG_VERTEX_LOCATION; tag++) {
+         if (var->data.location <= tag && tag - var->data.location < slots)
+            return tag - VARYING_SLOT_VAR0;
+      }
+   }
+   return -1;
+}
+
+/* Reserve complete locations even for scalar/component-qualified variables.
+ * The flat and explicit-per-vertex inputs cannot share arbitrary vec4 input
+ * modes. Use the union, since an output not consumed by this FS still belongs
+ * to the application (including transform feedback). No mutation on failure. */
+static uint32_t
+vertex_tag_occupied_locations(const nir_shader *nir, nir_variable_mode mode)
+{
+   uint32_t occupied = 0;
+   nir_foreach_variable_with_modes (var, nir, mode) {
+      if (var->data.location < VARYING_SLOT_VAR0 || var->data.location > VARYING_SLOT_VAR31 || var->data.patch)
+         continue;
+      const struct glsl_type *type = var->type;
+      if (nir_is_arrayed_io(var, nir->info.stage))
+         type = glsl_get_array_element(type);
+      const unsigned slots = nir_variable_count_slots(var, type);
+      const unsigned first = var->data.location - VARYING_SLOT_VAR0;
+      for (unsigned i = 0; i < slots && first + i < 32; i++)
+         occupied |= BITFIELD_BIT(first + i);
+   }
+   return occupied;
+}
+
+bool
+radv_nir_allocate_vertex_tags(const nir_shader *fs, const nir_shader *producer, struct radv_nir_vertex_tags *tags)
+{
+   assert(fs && fs->info.stage == MESA_SHADER_FRAGMENT);
+   assert(producer && (producer->info.stage == MESA_SHADER_VERTEX || producer->info.stage == MESA_SHADER_TESS_EVAL));
+   const uint32_t occupied = vertex_tag_occupied_locations(fs, nir_var_shader_in) |
+                             vertex_tag_occupied_locations(producer, nir_var_shader_out);
+   uint32_t free = ~occupied;
+   if (util_bitcount(free) < 2)
+      return false;
+
+   struct radv_nir_vertex_tags allocation = RADV_NIR_VERTEX_TAGS_DEFAULT;
+   if (occupied & (BITFIELD_BIT(30) | BITFIELD_BIT(31))) {
+      const unsigned flat = u_bit_scan(&free);
+      const unsigned vertex = u_bit_scan(&free);
+      allocation.flat_location = VARYING_SLOT_VAR0 + flat;
+      allocation.vertex_location = VARYING_SLOT_VAR0 + vertex;
+   }
+   *tags = allocation;
+   return true;
+}
+
+bool
+radv_nir_fs_needs_vertex_tags(nir_shader *fs)
+{
+   return has_per_vertex_inputs(fs) || uses_barycentric_coord(fs);
 }
 
 /* How many vertices the rasterized primitive has: the pipeline's topology when it is known, the hardware's primitive type
@@ -100,10 +173,11 @@ vertex_count(nir_builder *b, unsigned num_raster_vertices_per_prim)
  * which of the two the pipeline uses travels in the tags' lowest bit, because a pixel shader compiled in a pipeline library
  * (or under a dynamic provoking vertex) does not know it. */
 nir_def *
-radv_nir_ps5_vertex_order_slot(nir_builder *b, unsigned num_raster_vertices_per_prim)
+radv_nir_ps5_vertex_order_slot(nir_builder *b, unsigned num_raster_vertices_per_prim,
+                                const struct radv_nir_vertex_tags *tags)
 {
-   nir_variable *flat = find_variable(b->shader, nir_var_shader_in, PS5_TAG_FLAT_LOCATION);
-   nir_variable *vertex = find_variable(b->shader, nir_var_shader_in, PS5_TAG_VERTEX_LOCATION);
+   nir_variable *flat = find_variable(b->shader, nir_var_shader_in, tags->flat_location);
+   nir_variable *vertex = find_variable(b->shader, nir_var_shader_in, tags->vertex_location);
    assert(flat && vertex);
 
    nir_def *provoking = nir_load_var(b, flat);
@@ -117,18 +191,18 @@ radv_nir_ps5_vertex_order_slot(nir_builder *b, unsigned num_raster_vertices_per_
 }
 
 static void
-create_tag_variables(nir_shader *nir)
+create_tag_variables(nir_shader *nir, const struct radv_nir_vertex_tags *tags)
 {
-   if (find_variable(nir, nir_var_shader_in, PS5_TAG_FLAT_LOCATION))
+   if (find_variable(nir, nir_var_shader_in, tags->flat_location))
       return;
 
    nir_variable *flat = nir_variable_create(nir, nir_var_shader_in, glsl_uint_type(), "ps5_vertex_tag_flat");
-   flat->data.location = PS5_TAG_FLAT_LOCATION;
+   flat->data.location = tags->flat_location;
    flat->data.interpolation = INTERP_MODE_FLAT;
 
    nir_variable *vertex = nir_variable_create(nir, nir_var_shader_in, glsl_array_type(glsl_uint_type(), 3, 0),
                                               "ps5_vertex_tag_vertex");
-   vertex->data.location = PS5_TAG_VERTEX_LOCATION;
+   vertex->data.location = tags->vertex_location;
    vertex->data.per_vertex = true;
 }
 
@@ -153,7 +227,8 @@ rebuild_deref_with_vertex(nir_builder *b, nir_deref_path *path, unsigned vertex)
 }
 
 static bool
-lower_per_vertex_load(nir_builder *b, nir_intrinsic_instr *intrin, unsigned num_raster_vertices_per_prim)
+lower_per_vertex_load(nir_builder *b, nir_intrinsic_instr *intrin, unsigned num_raster_vertices_per_prim,
+                      const struct radv_nir_vertex_tags *tags)
 {
    if (intrin->intrinsic != nir_intrinsic_load_deref)
       return false;
@@ -167,7 +242,7 @@ lower_per_vertex_load(nir_builder *b, nir_intrinsic_instr *intrin, unsigned num_
 
    bool progress = false;
    nir_variable *var = path.path[0]->var;
-   if (var->data.per_vertex && !is_tag_location(var->data.location) && path.path[1] &&
+   if (var->data.per_vertex && !is_tag_location(var->data.location, tags) && path.path[1] &&
        path.path[1]->deref_type == nir_deref_type_array) {
       b->cursor = nir_before_instr(&intrin->instr);
 
@@ -182,7 +257,7 @@ lower_per_vertex_load(nir_builder *b, nir_intrinsic_instr *intrin, unsigned num_
       }
 
       if (ok) {
-         nir_def *first = radv_nir_ps5_vertex_order_slot(b, num_raster_vertices_per_prim);
+         nir_def *first = radv_nir_ps5_vertex_order_slot(b, num_raster_vertices_per_prim, tags);
          /* A line has two vertices and a point one: the vertex indices past the last repeat it (the CTS's {2p, 2p+1,
           * 2p+1}, and a point's {p, p, p}). */
          nir_def *count = vertex_count(b, num_raster_vertices_per_prim);
@@ -200,7 +275,8 @@ lower_per_vertex_load(nir_builder *b, nir_intrinsic_instr *intrin, unsigned num_
 }
 
 bool
-radv_nir_lower_fs_vertex_order(nir_shader *fs, unsigned num_raster_vertices_per_prim)
+radv_nir_lower_fs_vertex_order(nir_shader *fs, unsigned num_raster_vertices_per_prim,
+                                const struct radv_nir_vertex_tags *tags)
 {
    assert(fs->info.stage == MESA_SHADER_FRAGMENT);
 
@@ -208,7 +284,7 @@ radv_nir_lower_fs_vertex_order(nir_shader *fs, unsigned num_raster_vertices_per_
    if (!per_vertex && !uses_barycentric_coord(fs))
       return false;
 
-   create_tag_variables(fs);
+   create_tag_variables(fs, tags);
 
    bool progress = false;
    if (per_vertex) {
@@ -217,7 +293,7 @@ radv_nir_lower_fs_vertex_order(nir_shader *fs, unsigned num_raster_vertices_per_
          nir_foreach_block (block, impl) {
             nir_foreach_instr_safe (instr, block) {
                if (instr->type == nir_instr_type_intrinsic)
-                  progress |= lower_per_vertex_load(&b, nir_instr_as_intrinsic(instr), num_raster_vertices_per_prim);
+                  progress |= lower_per_vertex_load(&b, nir_instr_as_intrinsic(instr), num_raster_vertices_per_prim, tags);
             }
          }
          nir_progress(progress, impl, nir_metadata_none);
@@ -228,22 +304,16 @@ radv_nir_lower_fs_vertex_order(nir_shader *fs, unsigned num_raster_vertices_per_
    return true;
 }
 
-bool
-radv_nir_ps5_vertex_order_enabled(nir_shader *fs)
-{
-   return find_variable(fs, nir_var_shader_in, PS5_TAG_FLAT_LOCATION) != NULL;
-}
-
 /* The pre-rasterization stage's half: both tags are the same hash of the vertex's clip-space position, written at the end
  * of the shader where every write to the position is seen. */
 bool
-radv_nir_export_vertex_tags(nir_shader *nir, bool provoking_last)
+radv_nir_export_vertex_tags(nir_shader *nir, bool provoking_last, const struct radv_nir_vertex_tags *tags)
 {
    if (nir->info.stage != MESA_SHADER_VERTEX && nir->info.stage != MESA_SHADER_TESS_EVAL)
       return false;
 
    nir_variable *position = find_variable(nir, nir_var_shader_out, VARYING_SLOT_POS);
-   if (!position || find_variable(nir, nir_var_shader_out, PS5_TAG_FLAT_LOCATION))
+   if (!position || find_variable(nir, nir_var_shader_out, tags->flat_location))
       return false;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -277,10 +347,10 @@ radv_nir_export_vertex_tags(nir_shader *nir, bool provoking_last)
       return false;
 
    nir_variable *flat = nir_variable_create(nir, nir_var_shader_out, glsl_uint_type(), "ps5_vertex_tag_flat");
-   flat->data.location = PS5_TAG_FLAT_LOCATION;
+   flat->data.location = tags->flat_location;
    flat->data.interpolation = INTERP_MODE_FLAT;
    nir_variable *vertex = nir_variable_create(nir, nir_var_shader_out, glsl_uint_type(), "ps5_vertex_tag_vertex");
-   vertex->data.location = PS5_TAG_VERTEX_LOCATION;
+   vertex->data.location = tags->vertex_location;
    /* Each component is folded in with a multiply and shifts: a plain xor of products loses the sign bit when two
     * components flip it together, and (-1, -1) and (1, 1) are corners of the most common primitive there is. */
    nir_def *hash = nir_imm_int(&b, 0x9e3779b9u);

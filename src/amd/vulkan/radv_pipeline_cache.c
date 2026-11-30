@@ -51,47 +51,101 @@ radv_shader_destroy(struct vk_device *_device, struct vk_pipeline_cache_object *
    radv_free_shader_memory(device, shader->alloc);
 
    free(shader->code);
-   free(shader->dbg.spirv);
-   free(shader->dbg.nir_string);
-   free(shader->dbg.disasm_string);
-   free(shader->dbg.ir_string);
-   free(shader->dbg.args_string);
-   free(shader->dbg.statistics);
-   free(shader->dbg.debug_info);
+   radv_shader_debug_info_finish(&shader->dbg);
+   simple_mtx_destroy(&shader->replay_mtx);
 
    vk_pipeline_cache_object_finish(&shader->base);
    free(shader);
 }
 
+/* The outer blob extent must already be checked. Validate the section layout
+ * before shader creation or debug decoding follows offsets stored in it. */
+static bool
+radv_shader_binary_has_valid_layout(const struct radv_shader_binary *binary)
+{
+   switch (binary->type) {
+   case RADV_BINARY_TYPE_LEGACY: {
+      if (binary->total_size < sizeof(struct radv_shader_binary_legacy))
+         return false;
+      const struct radv_shader_binary_legacy *bin = (const void *)binary;
+      const uint64_t size = sizeof(*bin) + (uint64_t)bin->stats_size + bin->code_size + bin->ir_size +
+                            bin->disasm_size + bin->debug_info_size;
+      if (size != binary->total_size || bin->exec_size > bin->code_size ||
+          (bin->stats_size && bin->stats_size != sizeof(struct amd_stats)) ||
+          bin->debug_info_size % sizeof(struct ac_shader_debug_info))
+         return false;
+
+      const uint8_t *ir = bin->data + bin->stats_size + bin->code_size;
+      const uint8_t *disasm = ir + bin->ir_size;
+      return (!bin->ir_size || memchr(ir, 0, bin->ir_size)) &&
+             (!bin->disasm_size || memchr(disasm, 0, bin->disasm_size));
+   }
+   case RADV_BINARY_TYPE_RTLD: {
+      if (binary->total_size < sizeof(struct radv_shader_binary_rtld))
+         return false;
+      const struct radv_shader_binary_rtld *bin = (const void *)binary;
+      /* The LLVM producer stores the IR length without its trailing NUL and
+       * reserves that byte even when IR debug output is disabled. */
+      const uint64_t size = sizeof(*bin) + (uint64_t)bin->elf_size + bin->llvm_ir_size + 1;
+      if (size != binary->total_size)
+         return false;
+      return !bin->llvm_ir_size || memchr(bin->data + bin->elf_size, 0, (size_t)bin->llvm_ir_size + 1);
+   }
+   default:
+      return false;
+   }
+}
+
 struct radv_shader *
 radv_shader_deserialize(struct radv_device *device, const void *key_data, size_t key_size, struct blob_reader *blob)
 {
+   if (!key_data || key_size != sizeof(((struct radv_shader *)0)->hash) || blob->overrun)
+      return NULL;
+
    const struct radv_shader_binary *binary = blob_read_bytes(blob, sizeof(struct radv_shader_binary));
+   if (!binary || blob->overrun || binary->total_size < sizeof(*binary))
+      return NULL;
+
+   /* Shader creation hashes the complete binary and reads its payload. Validate
+    * and consume that extent before passing it to any of those readers. */
+   blob_skip_bytes(blob, binary->total_size - sizeof(*binary));
+   if (blob->overrun || !radv_shader_binary_has_valid_layout(binary))
+      return NULL;
 
    struct radv_shader *shader;
    radv_shader_create_uncached(device, binary, false, NULL, NULL, &shader);
    if (!shader)
       return NULL;
 
-   radv_parse_binary_debug_info(&device->compiler_info, binary, &shader->dbg);
+   if (radv_parse_binary_debug_info(&device->compiler_info, binary, &shader->dbg) != VK_SUCCESS)
+      goto fail;
 
-   assert(key_size == sizeof(shader->hash));
    memcpy(shader->hash, key_data, key_size);
-   blob_skip_bytes(blob, binary->total_size - sizeof(struct radv_shader_binary));
 
    /* serialize_binary() has a fast path for when this debug information doesn't exist. */
    if (blob->current != blob->end) {
       shader->dbg.spirv_size = blob_read_uint32(blob);
-      shader->dbg.spirv = malloc(shader->dbg.spirv_size);
+      if (shader->dbg.spirv_size) {
+         shader->dbg.spirv = malloc(shader->dbg.spirv_size);
+         if (!shader->dbg.spirv)
+            goto fail;
+      }
       blob_copy_bytes(blob, shader->dbg.spirv, shader->dbg.spirv_size);
 
       const char *nir_string = blob_read_string(blob);
       const char *args_string = blob_read_string(blob);
       shader->dbg.nir_string = (nir_string && nir_string[0]) ? strdup(nir_string) : NULL;
       shader->dbg.args_string = (args_string && args_string[0]) ? strdup(args_string) : NULL;
+      if (blob->overrun || (nir_string && nir_string[0] && !shader->dbg.nir_string) ||
+          (args_string && args_string[0] && !shader->dbg.args_string))
+         goto fail;
    }
 
    return shader;
+
+fail:
+   radv_shader_unref(device, shader);
+   return NULL;
 }
 
 static struct vk_pipeline_cache_object *
@@ -203,10 +257,16 @@ radv_shader_create(struct radv_device *device, struct vk_pipeline_cache *cache, 
    if (radv_is_cache_disabled(&device->compiler_info, cache) || skip_cache || (dbg && dbg->dump_shader)) {
       struct radv_shader *shader;
       radv_shader_create_uncached(device, binary, false, NULL, dbg, &shader);
+      if (!shader)
+         return NULL;
       /* radv_parse_binary_debug_info() might have been done earlier by radv_shader_dump_asm(). Skip it in that case to
        * avoid memory leaks. */
-      if (!dbg || (!dbg->statistics && !dbg->ir_string && !dbg->disasm_string && !dbg->debug_info_count))
-         radv_parse_binary_debug_info(&device->compiler_info, binary, &shader->dbg);
+      if (!dbg || (!dbg->statistics && !dbg->ir_string && !dbg->disasm_string && !dbg->debug_info_count)) {
+         if (radv_parse_binary_debug_info(&device->compiler_info, binary, &shader->dbg) != VK_SUCCESS) {
+            radv_shader_unref(device, shader);
+            return NULL;
+         }
+      }
       return shader;
    }
 
@@ -248,8 +308,13 @@ const struct vk_pipeline_cache_object_ops radv_pipeline_ops;
 static struct radv_pipeline_cache_object *
 radv_pipeline_cache_object_create(struct vk_device *device, unsigned num_shaders, const void *hash, unsigned data_size)
 {
-   const size_t size =
-      sizeof(struct radv_pipeline_cache_object) + (num_shaders * sizeof(struct radv_shader *)) + data_size;
+   size_t size = sizeof(struct radv_pipeline_cache_object);
+   if (data_size > SIZE_MAX - size)
+      return NULL;
+   size += data_size;
+   if (num_shaders > (SIZE_MAX - size) / sizeof(struct radv_shader *))
+      return NULL;
+   size += num_shaders * sizeof(struct radv_shader *);
 
    struct radv_pipeline_cache_object *object = vk_alloc(&device->alloc, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_CACHE);
    if (!object)
@@ -285,12 +350,25 @@ static struct vk_pipeline_cache_object *
 radv_pipeline_cache_object_deserialize(struct vk_pipeline_cache *cache, const void *key_data, size_t key_size,
                                        struct blob_reader *blob)
 {
-   struct radv_device *device = container_of(cache->base.device, struct radv_device, vk);
-   assert(key_size == BLAKE3_KEY_LEN);
-   unsigned total_size = blob->end - blob->current;
-   unsigned num_shaders = blob_read_uint32(blob);
-   unsigned data_size = blob_read_uint32(blob);
+   if (!key_data || key_size != BLAKE3_KEY_LEN || blob->overrun)
+      return NULL;
 
+   const size_t total_size = blob->end - blob->current;
+   if (total_size > UINT32_MAX)
+      return NULL;
+
+   const unsigned num_shaders = blob_read_uint32(blob);
+   const unsigned data_size = blob_read_uint32(blob);
+   if (blob->overrun)
+      return NULL;
+
+   /* The serialized record contains exactly the shader keys and opaque pipeline data. */
+   const size_t remaining = blob->end - blob->current;
+   if (num_shaders > remaining / sizeof(blake3_hash) ||
+       data_size != remaining - num_shaders * sizeof(blake3_hash))
+      return NULL;
+
+   struct radv_device *device = container_of(cache->base.device, struct radv_device, vk);
    struct radv_pipeline_cache_object *object;
    object = radv_pipeline_cache_object_create(&device->vk, num_shaders, key_data, data_size);
    if (!object)

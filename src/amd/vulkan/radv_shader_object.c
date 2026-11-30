@@ -284,16 +284,17 @@ radv_shader_object_split_gs(struct radv_shader_object *shader_obj, struct radv_d
    struct radv_shader_debug_info gs_copy_debug = {0};
    struct radv_shader_binary *gs_copy_binary = NULL;
    struct radv_shader *gs_copy_shader = NULL;
-   radv_graphics_shaders_compile(compiler_info, NULL, stages, &gfx_state, false, NULL, false, debug, binaries,
-                                 &gs_copy_debug, &gs_copy_binary, NULL);
-   radv_graphics_shaders_create(device, NULL, true, shaders, binaries, debug, &gs_copy_shader, gs_copy_binary,
-                                &gs_copy_debug);
+   VkResult result = radv_graphics_shaders_compile(compiler_info, NULL, stages, &gfx_state, false, NULL,
+                                                         false, debug, binaries, &gs_copy_debug, &gs_copy_binary, NULL);
+   if (result == VK_SUCCESS)
+      result = radv_graphics_shaders_create(device, NULL, true, shaders, binaries, debug, &gs_copy_shader, gs_copy_binary,
+                                   &gs_copy_debug);
    ralloc_free(stages[MESA_SHADER_VERTEX].nir);
    free(gs_copy_binary);
 
    shader_obj->gs_compute.rast = shaders[MESA_SHADER_VERTEX];
    shader_obj->gs_compute.rast_binary = binaries[MESA_SHADER_VERTEX];
-   return shader_obj->gs_compute.rast ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+   return result != VK_SUCCESS ? result : shader_obj->gs_compute.rast ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
 }
 
 /* A tessellation control or evaluation object's pass, from its NIR
@@ -404,9 +405,15 @@ radv_shader_object_init_graphics(struct radv_shader_object *shader_obj, struct r
       struct radv_shader_debug_info debug[MESA_VULKAN_SHADER_STAGES] = {0};
       struct radv_shader_debug_info gs_copy_debug = {0};
 
-      radv_graphics_shaders_compile(&device->compiler_info, NULL, stages, &gfx_state, false, NULL, false, debug,
-                                    binaries, &gs_copy_debug, &shader_obj->gs.copy_binary, NULL);
-      radv_graphics_shaders_create(device, NULL, true, shaders, binaries, debug, &shader_obj->gs.copy_shader,
+      VkResult result = radv_graphics_shaders_compile(&device->compiler_info, NULL, stages, &gfx_state,
+                                                            false, NULL, false, debug, binaries, &gs_copy_debug,
+                                                            &shader_obj->gs.copy_binary, NULL);
+      if (result != VK_SUCCESS) {
+         ralloc_free(stages[stage].nir);
+         ralloc_free(stages[MESA_SHADER_GEOMETRY].gs_copy_shader);
+         return result;
+      }
+      result = radv_graphics_shaders_create(device, NULL, true, shaders, binaries, debug, &shader_obj->gs.copy_shader,
                                    shader_obj->gs.copy_binary, &gs_copy_debug);
 
       shader = shaders[stage];
@@ -417,6 +424,8 @@ radv_shader_object_init_graphics(struct radv_shader_object *shader_obj, struct r
 
       shader_obj->shader = shader;
       shader_obj->binary = binary;
+      if (result != VK_SUCCESS)
+         return result;
    } else {
       VkShaderStageFlags next_stages = pCreateInfo->nextStage;
 
@@ -436,9 +445,15 @@ radv_shader_object_init_graphics(struct radv_shader_object *shader_obj, struct r
          radv_shader_stage_init(pCreateInfo, &stages[stage]);
          stages[stage].next_stage = next_stage;
 
-         radv_graphics_shaders_compile(&device->compiler_info, NULL, stages, &gfx_state, false, NULL, false, debug,
-                                       binaries, &gs_copy_debug, &shader_obj->gs.copy_binary, NULL);
-         radv_graphics_shaders_create(device, NULL, true, shaders, binaries, debug, &shader_obj->gs.copy_shader,
+         VkResult result = radv_graphics_shaders_compile(&device->compiler_info, NULL, stages, &gfx_state,
+                                                               false, NULL, false, debug, binaries, &gs_copy_debug,
+                                                               &shader_obj->gs.copy_binary, NULL);
+         if (result != VK_SUCCESS) {
+            ralloc_free(stages[stage].nir);
+            ralloc_free(stages[MESA_SHADER_GEOMETRY].gs_copy_shader);
+            return result;
+         }
+         result = radv_graphics_shaders_create(device, NULL, true, shaders, binaries, debug, &shader_obj->gs.copy_shader,
                                       shader_obj->gs.copy_binary, &gs_copy_debug);
 
          shader = shaders[stage];
@@ -470,6 +485,8 @@ radv_shader_object_init_graphics(struct radv_shader_object *shader_obj, struct r
             shader_obj->shader = shader;
             shader_obj->binary = binary;
          }
+         if (result != VK_SUCCESS)
+            return result;
       }
    }
 
@@ -493,7 +510,7 @@ radv_shader_object_init_compute(struct radv_shader_object *shader_obj, struct ra
    shader_obj->shader = cs_shader;
    shader_obj->binary = cs_binary;
 
-   return VK_SUCCESS;
+   return cs_shader ? VK_SUCCESS : VK_ERROR_OUT_OF_DEVICE_MEMORY;
 }
 
 static VkResult
@@ -796,10 +813,20 @@ radv_shader_object_create_linked(VkDevice _device, uint32_t createInfoCount, con
    struct radv_shader_binary *gs_copy_binary = NULL;
    struct radv_shader_debug_info gs_copy_debug = {0};
 
-   radv_graphics_shaders_compile(&device->compiler_info, NULL, stages, &gfx_state, false, NULL, false, debug, binaries,
-                                 &gs_copy_debug, &gs_copy_binary, NULL);
-   radv_graphics_shaders_create(device, NULL, true, shaders, binaries, debug, &gs_copy_shader, gs_copy_binary,
-                                &gs_copy_debug);
+   const VkResult compile_result = radv_graphics_shaders_compile(&device->compiler_info, NULL, stages, &gfx_state,
+                                                                 false, NULL, false, debug, binaries, &gs_copy_debug,
+                                                                 &gs_copy_binary, NULL);
+   if (compile_result != VK_SUCCESS) {
+      for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++)
+         ralloc_free(stages[i].nir);
+      ralloc_free(stages[MESA_SHADER_GEOMETRY].gs_copy_shader);
+      return vk_error(device, compile_result);
+   }
+   VkResult result = radv_graphics_shaders_create(device, NULL, true, shaders, binaries, debug, &gs_copy_shader,
+                                                  gs_copy_binary, &gs_copy_debug);
+   unsigned created_count = 0;
+   if (result != VK_SUCCESS)
+      goto cleanup;
 
    for (unsigned i = 0; i < createInfoCount; i++) {
       const VkShaderCreateInfoEXT *pCreateInfo = &pCreateInfos[i];
@@ -807,8 +834,10 @@ radv_shader_object_create_linked(VkDevice _device, uint32_t createInfoCount, con
       struct radv_shader_object *shader_obj;
 
       shader_obj = vk_zalloc2(&device->vk.alloc, pAllocator, sizeof(*shader_obj), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
-      if (shader_obj == NULL)
-         return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      if (shader_obj == NULL) {
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto cleanup;
+      }
 
       vk_object_base_init(&device->vk, &shader_obj->base, VK_OBJECT_TYPE_SHADER_EXT);
 
@@ -843,20 +872,46 @@ radv_shader_object_create_linked(VkDevice _device, uint32_t createInfoCount, con
       if (s == MESA_SHADER_GEOMETRY) {
          shader_obj->gs.copy_shader = gs_copy_shader;
          shader_obj->gs.copy_binary = gs_copy_binary;
+         gs_copy_shader = NULL;
+         gs_copy_binary = NULL;
       }
 
+      /* Ownership has moved to the object, including on a later failure. */
+      shaders[s] = NULL;
+      binaries[s] = NULL;
       ralloc_free(stages[s].nir);
+      stages[s].nir = NULL;
 
       pShaders[i] = radv_shader_object_to_handle(shader_obj);
 
-      const VkResult result = radv_shader_object_init_gs_compute(shader_obj, device, pCreateInfo);
+      created_count++;
+      result = radv_shader_object_init_gs_compute(shader_obj, device, pCreateInfo);
       if (result != VK_SUCCESS)
-         return vk_error(device, result);
+         goto cleanup;
    }
 
+cleanup:
+   if (result != VK_SUCCESS) {
+      /* The outer API publishes a linked group only when the entire group
+       * succeeds, so none of these partial objects can be left to the app. */
+      for (unsigned i = 0; i < created_count; i++) {
+         VK_FROM_HANDLE(radv_shader_object, shader_obj, pShaders[i]);
+         radv_shader_object_destroy(device, shader_obj, pAllocator);
+         pShaders[i] = VK_NULL_HANDLE;
+      }
+   }
+   for (unsigned i = 0; i < MESA_VULKAN_SHADER_STAGES; i++) {
+      if (shaders[i])
+         radv_shader_unref(device, shaders[i]);
+      free(binaries[i]);
+      ralloc_free(stages[i].nir);
+   }
+   if (gs_copy_shader)
+      radv_shader_unref(device, gs_copy_shader);
+   free(gs_copy_binary);
    ralloc_free(stages[MESA_SHADER_GEOMETRY].gs_copy_shader);
 
-   return VK_SUCCESS;
+   return result == VK_SUCCESS ? VK_SUCCESS : vk_error(device, result);
 }
 
 struct stage_idx {

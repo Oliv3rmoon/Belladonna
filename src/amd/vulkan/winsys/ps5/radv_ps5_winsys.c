@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "radv_cpu_relax.h"
 #include "radv_ps5_winsys.h"
 
 #include <assert.h>
@@ -53,7 +54,7 @@ radv_ps5_queue_create(void)
    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
    simple_mtx_init(&queue->submit_lock, mtx_plain);
    mtx_init(&queue->sync_lock, mtx_plain);
-   cnd_init(&queue->sync_cond);
+   u_cnd_monotonic_init(&queue->sync_cond);
    radv_ps5_queue_instance = queue;
 }
 
@@ -64,15 +65,37 @@ radv_ps5_queue_get(void)
    return radv_ps5_queue_instance;
 }
 
+bool
+radv_ps5_queue_is_lost(struct radv_ps5_queue *queue)
+{
+   return p_atomic_read(&queue->lost) != 0;
+}
+
+bool
+radv_ps5_queue_set_lost(struct radv_ps5_queue *queue)
+{
+   if (p_atomic_cmpxchg(&queue->lost, 0, 1) != 0)
+      return false;
+   /* No sync_lock here: loss can be detected while either queue lock is held.
+    * The sticky predicate and bounded condition waits also cover a waiter
+    * entering its sleep concurrently with this broadcast. */
+   u_cnd_monotonic_broadcast(&queue->sync_cond);
+   return true;
+}
+
 uint64_t
 radv_ps5_queue_poll(struct radv_ps5_queue *queue)
 {
-   const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
    /* The marker holds the low 32 bits of the newest sequence the GPU has run.
     * Its CPU cache line may hold an older value, so it is evicted before the
     * read, as ps5vk's marker poll does. */
    radv_ps5_cpu_flush((const void *)queue->marker, sizeof(*queue->marker));
    const uint32_t marker = *queue->marker;
+   /* Sample the published upper bound after the marker. A concurrent submit
+    * publishes its sequence before the GPU can write it; sampling in the
+    * opposite order can pair a newer marker with an older upper bound and
+    * underflow completed, falsely retiring every in-flight submission. */
+   const uint64_t submitted = p_atomic_read(&queue->submitted_seq);
    /* The GPU never lags the CPU by 2^32 submissions, so the newest sequence
     * with these low bits that is not past the submitted one is the one. */
    const uint64_t completed = submitted - (uint32_t)((uint32_t)submitted - marker);
@@ -92,6 +115,13 @@ radv_ps5_queue_poll(struct radv_ps5_queue *queue)
  * means the GPU is not running it: the device is lost (ps5vk gives up after 2 s;
  * a conformance run's heaviest cases need more). */
 #define RADV_PS5_STALL_NS (UINT64_C(10) * 1000000000)
+/* RADV_PS5_STALL_TIMEOUT_MS replaces RADV_PS5_STALL_NS for a process, within
+ * these bounds: a game whose single submissions legitimately run for longer (a
+ * huge shader-cache rebuild, a conformance case) can be given more time, and a
+ * test can be given less. Anything that is not a plain decimal number of
+ * milliseconds keeps the default. */
+#define RADV_PS5_STALL_MIN_MS UINT64_C(2000)
+#define RADV_PS5_STALL_MAX_MS UINT64_C(120000)
 /* Before sleeping, the marker is checked in a loop for this long: most waits
  * end well inside a millisecond (PS5_Vulkan R36). */
 #define RADV_PS5_SPIN_NS UINT64_C(1500000)
@@ -866,9 +896,72 @@ radv_ps5_record_submission(struct radv_ps5_queue *queue, uint32_t words, uint32_
    record->depends = depends;
 }
 
+/* The stall threshold RADV_PS5_STALL_TIMEOUT_MS's text asks for, in nanoseconds:
+ * clamped to [RADV_PS5_STALL_MIN_MS, RADV_PS5_STALL_MAX_MS]; RADV_PS5_STALL_NS
+ * when the text is absent, empty or not only decimal digits. */
+static uint64_t
+radv_ps5_parse_stall_ms(const char *text)
+{
+   if (!text || !*text)
+      return RADV_PS5_STALL_NS;
+   uint64_t ms = 0;
+   for (const char *c = text; *c; c++) {
+      if (*c < '0' || *c > '9')
+         return RADV_PS5_STALL_NS;
+      /* Saturates above the maximum instead of overflowing. */
+      if (ms <= RADV_PS5_STALL_MAX_MS)
+         ms = ms * 10 + (uint64_t)(*c - '0');
+   }
+   ms = MAX2(ms, RADV_PS5_STALL_MIN_MS);
+   ms = MIN2(ms, RADV_PS5_STALL_MAX_MS);
+   return ms * 1000000;
+}
+
+/* The process's stall threshold, read from the environment the first time it is
+ * needed; an application sets the variable before it creates its Vulkan device. */
+static uint64_t
+radv_ps5_stall_ns(void)
+{
+   static uint64_t stall_ns;
+   uint64_t ns = p_atomic_read(&stall_ns);
+   if (ns == 0) {
+      ns = radv_ps5_parse_stall_ms(getenv("RADV_PS5_STALL_TIMEOUT_MS"));
+      if (p_atomic_cmpxchg(&stall_ns, UINT64_C(0), ns) == 0 && ns != RADV_PS5_STALL_NS)
+         fprintf(stderr, "radv/ps5: GPU stall timeout %" PRIu64 " ms (RADV_PS5_STALL_TIMEOUT_MS)\n",
+                 ns / 1000000);
+   }
+   return ns;
+}
+
+bool
+radv_ps5_queue_check_progress(struct radv_ps5_queue *queue, uint64_t seq, uint64_t completed,
+                              uint64_t now, uint64_t *last, uint64_t *progress_at)
+{
+   if (radv_ps5_queue_is_lost(queue))
+      return false;
+   if (seq == 0 || completed >= seq || completed != *last) {
+      *last = completed;
+      *progress_at = now;
+   } else if (now - *progress_at > radv_ps5_stall_ns()) {
+      /* Latch before diagnostics: callbacks and other queues must immediately
+       * see the loss, even if the best-effort diagnostic itself cannot finish. */
+      /* Only the thread that latched loss owns the shared diagnostic scratch
+       * storage. Other waiters may have passed their initial lost check too. */
+      if (radv_ps5_queue_set_lost(queue)) {
+         radv_ps5_dump_stall(queue, seq, completed);
+         fprintf(stderr, "radv/ps5: the GPU has not reached submission %" PRIu64 " (at %" PRIu64 ") in %" PRIu64
+                 " ms\n", seq, completed, radv_ps5_stall_ns() / 1000000);
+      }
+      return false;
+   }
+   return true;
+}
+
 bool
 radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs_timeout_ns)
 {
+   if (radv_ps5_queue_is_lost(queue))
+      return false;
    uint64_t completed = radv_ps5_queue_poll(queue);
    if (completed >= seq)
       return true;
@@ -877,23 +970,18 @@ radv_ps5_queue_wait_seq(struct radv_ps5_queue *queue, uint64_t seq, uint64_t abs
    uint64_t progress_at = now;
    uint64_t last = completed;
    for (;;) {
+      if (radv_ps5_queue_is_lost(queue))
+         return false;
       completed = radv_ps5_queue_poll(queue);
       if (completed >= seq)
          return true;
       now = os_time_get_nano();
       if (now >= abs_timeout_ns)
          return false;
-      if (completed != last) {
-         last = completed;
-         progress_at = now;
-      } else if (now - progress_at > RADV_PS5_STALL_NS) {
-         radv_ps5_dump_stall(queue, seq, completed); /* ProsperoEden: tools/patch-radv-submission-dump.py */
-         fprintf(stderr, "radv/ps5: the GPU has not reached submission %" PRIu64 " (at %" PRIu64 ") in %u s\n", seq,
-                 completed, (unsigned)(RADV_PS5_STALL_NS / 1000000000));
+      if (!radv_ps5_queue_check_progress(queue, seq, completed, now, &last, &progress_at))
          return false;
-      }
       if (now < spin_until)
-         __builtin_ia32_pause();
+         radv_cpu_relax();
       else
          radv_ps5_sleep_us(1000);
    }

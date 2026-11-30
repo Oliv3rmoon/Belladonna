@@ -62,7 +62,7 @@ radv_ps5_sync_set(struct radv_ps5_sync *sync, bool pending, uint64_t seq)
    sync->pending = pending;
    sync->seq = seq;
    if (pending)
-      cnd_broadcast(&queue->sync_cond);
+      u_cnd_monotonic_broadcast(&queue->sync_cond);
    mtx_unlock(&queue->sync_lock);
 }
 
@@ -95,7 +95,7 @@ radv_ps5_sync_move(struct vk_device *device, struct vk_sync *dst, struct vk_sync
    s->pending = false;
    s->seq = 0;
    if (d->pending)
-      cnd_broadcast(&queue->sync_cond);
+      u_cnd_monotonic_broadcast(&queue->sync_cond);
    mtx_unlock(&queue->sync_lock);
    return VK_SUCCESS;
 }
@@ -119,9 +119,15 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
    (void)device;
    struct radv_ps5_queue *const queue = radv_ps5_sync_queue();
    const bool any = flags & VK_SYNC_WAIT_ANY;
+   uint64_t progress_at = os_time_get_nano();
+   uint64_t last = radv_ps5_queue_poll(queue);
 
    mtx_lock(&queue->sync_lock);
    for (;;) {
+      if (radv_ps5_queue_is_lost(queue)) {
+         mtx_unlock(&queue->sync_lock);
+         return VK_ERROR_DEVICE_LOST;
+      }
       uint32_t ready = 0;
       /* The sequence the slowest ready-but-running wait still needs. */
       uint64_t need = 0;
@@ -145,13 +151,22 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
          mtx_unlock(&queue->sync_lock);
          return VK_TIMEOUT;
       }
+      /* WAIT_ANY and a mixture of submitted and host-pending waits must also
+       * detect a stopped GPU. A host-only wait has no GPU progress requirement.
+       * Run diagnostics outside sync_lock so their callbacks cannot deadlock. */
+      mtx_unlock(&queue->sync_lock);
+      const bool progress = radv_ps5_queue_check_progress(queue, need, radv_ps5_queue_poll(queue), now,
+                                                         &last, &progress_at);
+      if (!progress)
+         return VK_ERROR_DEVICE_LOST;
+      mtx_lock(&queue->sync_lock);
       if (all_pending && need != 0) {
          /* Everything waited for is submitted: the rest is the GPU's. */
          mtx_unlock(&queue->sync_lock);
          if (any) {
             radv_ps5_sleep_us(100);
          } else if (!radv_ps5_queue_wait_seq(queue, need, abs_timeout_ns)) {
-            return os_time_get_nano() >= abs_timeout_ns ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
+            return radv_ps5_queue_is_lost(queue) ? VK_ERROR_DEVICE_LOST : VK_TIMEOUT;
          }
          mtx_lock(&queue->sync_lock);
          continue;
@@ -162,7 +177,7 @@ radv_ps5_sync_wait_many(struct vk_device *device, uint32_t wait_count, const str
       const uint64_t wake = MIN2(abs_timeout_ns, now + 1000000);
       until.tv_sec = wake / 1000000000;
       until.tv_nsec = wake % 1000000000;
-      cnd_timedwait(&queue->sync_cond, &queue->sync_lock, &until);
+      u_cnd_monotonic_timedwait(&queue->sync_cond, &queue->sync_lock, &until);
    }
 }
 
@@ -183,6 +198,8 @@ VkResult
 radv_ps5_sync_wait_submitted(uint32_t wait_count, const struct vk_sync_wait *waits, uint64_t *seq)
 {
    *seq = 0;
+   if (radv_ps5_queue_is_lost(radv_ps5_sync_queue()))
+      return VK_ERROR_DEVICE_LOST;
    if (wait_count == 0)
       return VK_SUCCESS;
    const VkResult result = radv_ps5_sync_wait_many(NULL, wait_count, waits, VK_SYNC_WAIT_PENDING, OS_TIMEOUT_INFINITE);
@@ -208,7 +225,7 @@ radv_ps5_sync_signal_seq(uint32_t signal_count, const struct vk_sync_signal *sig
       sync->pending = true;
       sync->seq = seq;
    }
-   cnd_broadcast(&queue->sync_cond);
+   u_cnd_monotonic_broadcast(&queue->sync_cond);
    mtx_unlock(&queue->sync_lock);
 }
 

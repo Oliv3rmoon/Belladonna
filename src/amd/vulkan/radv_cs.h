@@ -22,7 +22,16 @@
 static inline unsigned
 radeon_check_space(struct radeon_winsys *ws, struct ac_cmdbuf *cs, unsigned needed)
 {
-   assert(cs->cdw <= cs->reserved_dw);
+   assert(ac_cmdbuf_recording_failed(cs) || cs->cdw <= cs->reserved_dw);
+#ifdef RADV_PS5
+   /* A failed stream's cdw is logical: it can exceed retained storage. Never
+    * subtract it from capacity or interpret a later reservation as recovery. */
+   if (ac_cmdbuf_recording_failed(cs)) {
+      cs->cdw = 0;
+      cs->reserved_dw = needed;
+      return needed;
+   }
+#endif
    if (cs->max_dw - cs->cdw < needed)
       ws->cs_grow(cs, needed);
    cs->reserved_dw = MAX2(cs->reserved_dw, cs->cdw + needed);

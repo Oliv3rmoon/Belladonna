@@ -263,6 +263,7 @@ struct ac_tracked_regs {
                             uint32_t __cs_num = __cs->cdw;                        \
                             UNUSED uint32_t __cs_num_initial = __cs_num;          \
                             UNUSED uint32_t __cs_reserved_dw = __cs->reserved_dw; \
+                            UNUSED bool __cs_failed = ac_cmdbuf_recording_failed(__cs); \
                             UNUSED uint32_t *__cs_buf = __cs->buf
 
 #define ac_cmdbuf_begin_again(cs) do { \
@@ -270,27 +271,34 @@ struct ac_tracked_regs {
    __cs = (cs);                        \
    __cs_num = __cs->cdw;               \
    __cs_num_initial = __cs_num;        \
+   __cs_reserved_dw = __cs->reserved_dw; \
+   __cs_failed = ac_cmdbuf_recording_failed(__cs); \
    __cs_buf = __cs->buf;               \
 } while (0)
 
 #define ac_cmdbuf_emit(value)                                   \
    do {                                                         \
-      assert(!__cs_reserved_dw || __cs_num < __cs_reserved_dw); \
-      __cs_buf[__cs_num++] = (value);                           \
+      const uint32_t __cs_value = (value);                    \
+      assert(__cs_failed || !__cs_reserved_dw || __cs_num < __cs_reserved_dw); \
+      if (!__cs_failed)                                        \
+         __cs_buf[__cs_num] = __cs_value;                       \
+      __cs_num++;                           \
    } while (0)
 
 #define ac_cmdbuf_packets_added()  (__cs_num != __cs_num_initial)
 
 #define ac_cmdbuf_emit_array(values, num) do {                       \
    unsigned __n = (num);                                             \
-   assert(!__cs_reserved_dw || __cs_num + __n <= __cs_reserved_dw);  \
-   memcpy(__cs_buf + __cs_num, (values), __n * 4);                   \
+   const void *__cs_values = (values);                         \
+   assert(__cs_failed || !__cs_reserved_dw || __cs_num + __n <= __cs_reserved_dw); \
+   if (!__cs_failed)                                               \
+      memcpy(__cs_buf + __cs_num, __cs_values, (size_t)__n * 4);                   \
    __cs_num += __n;                                                  \
 } while (0)
 
 #define ac_cmdbuf_end() do {           \
    __cs->cdw = __cs_num;               \
-   assert(__cs->cdw <= __cs->max_dw);  \
+   assert(__cs_failed || __cs->cdw <= __cs->max_dw);  \
    __cs = NULL;                        \
 } while (0)
 
@@ -452,7 +460,8 @@ struct ac_tracked_regs {
          __cs_num--; /* no registers have been set, back off */                           \
       } else {                                                                            \
          unsigned __dw_count = __cs_num - (header) - 2;                                   \
-         __cs_buf[(header)] = PKT3((packet), __dw_count, 0) | PKT3_RESET_FILTER_CAM_S(1); \
+         if (!__cs_failed)                                                               \
+            __cs_buf[(header)] = PKT3((packet), __dw_count, 0) | PKT3_RESET_FILTER_CAM_S(1); \
       }                                                                                   \
    } while (0)
 
